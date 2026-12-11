@@ -1,0 +1,132 @@
+import std::fmt;
+import std::fs;
+import std::http;
+import std::http::h3;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+import std::tls;
+
+error AppError {
+    InvalidOption,
+    MissingValue,
+    MissingUrl,
+    UnsafeFilename,
+    TooManyRedirects,
+    NonReplayableRedirect,
+    OutputFailed,
+    InputFailed,
+    CertificateFailed,
+    QuicHandshakeFailed,
+    HttpFailed,
+}
+
+error Failure = AppError or h3::IoFailure or http::DecodeFailure or tls::RootsFailure or fs::Error or io::Error or process::Error;
+
+fn equal(a: []u8, b: []u8) -> bool { return mem::equal_bytes(a, b); }
+
+fn starts(text: []u8, prefix: []u8) -> bool {
+    return mem::len(text) >= mem::len(prefix) and equal(text[0..mem::len(prefix)], prefix);
+}
+
+fn find_byte(text: []u8, byte: u8, from: i64) -> ?i64 {
+    for from..mem::len(text) |i| { if text[i] == byte { return i; } }
+    return null;
+}
+
+fn trim(text: []u8) -> []u8 {
+    var begin = 0;
+    var end = mem::len(text);
+    while begin < end and (text[begin] == ' ' or text[begin] == '\t') { begin = begin + 1; }
+    while end > begin and (text[end - 1] == ' ' or text[end - 1] == '\t') { end = end - 1; }
+    return text[begin..end];
+}
+
+fn replace_text(allocator: Allocator, var out: string::String, text: []u8) -> mem::Error!void {
+    out.clear();
+    try out.append_bytes_alloc(allocator, text);
+
+    return;
+}
+
+fn decimal(text: []u8) -> AppError!i64 {
+    if mem::len(text) == 0 { return AppError::InvalidOption; }
+    var value = 0;
+    for 0..mem::len(text) |byte_index| {
+        let byte = text[byte_index];
+        if byte < '0' or byte > '9' or value > 922337203685477579 { return AppError::InvalidOption; }
+        value = value * 10 + cast<i64>(byte - '0');
+    }
+    return value;
+}
+
+fn timeout_millis(text: []u8) -> AppError!i64 {
+    if mem::len(text) == 0 { return AppError::InvalidOption; }
+    let dot = find_byte(text, '.', 0) orelse mem::len(text);
+    let seconds = if dot == 0 { 0 } else { try decimal(text[0..dot]) };
+    if seconds > 2147483647 { return AppError::InvalidOption; }
+    var millis = 0;
+    if dot < mem::len(text) {
+        let fraction = text[dot + 1..mem::len(text)];
+        if mem::len(fraction) == 0 { return AppError::InvalidOption; }
+        var place = 100;
+        var round_up = false;
+        for 0..mem::len(fraction) |byte_index| {
+            let byte = fraction[byte_index];
+            if byte < '0' or byte > '9' { return AppError::InvalidOption; }
+            millis = millis + cast<i64>(byte - '0') * place;
+            if place == 0 and byte != '0' { round_up = true; }
+            place = place / 10;
+        }
+        if round_up { millis = millis + 1; }
+    }
+    return seconds * 1000 + millis;
+}
+
+fn append_number(allocator: Allocator, var out: string::String, number: i64) -> mem::Error!void {
+    try fmt::append_i64_alloc(allocator, var out, number);
+
+    return;
+}
+
+fn crlf(allocator: Allocator, var out: string::String) -> mem::Error!void {
+    try out.append_byte_alloc(allocator, 13);
+    try out.append_byte_alloc(allocator, 10);
+
+    return;
+}
+
+fn basic_auth(allocator: Allocator, credentials: []u8) -> mem::Error!string::String {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var out = try string::from_bytes_alloc(allocator, "Basic ");
+    errdefer out.deinit(allocator);
+    var at = 0;
+    while at < mem::len(credentials) {
+        let a = cast<i64>(credentials[at]);
+        let b = if at + 1 < mem::len(credentials) { cast<i64>(credentials[at + 1]) } else { 0 };
+        let c = if at + 2 < mem::len(credentials) { cast<i64>(credentials[at + 2]) } else { 0 };
+        try out.append_byte_alloc(allocator, alphabet[a / 4]);
+        try out.append_byte_alloc(allocator, alphabet[(a % 4) * 16 + b / 16]);
+        try out.append_byte_alloc(allocator, if at + 1 < mem::len(credentials) { alphabet[(b % 16) * 4 + c / 64] } else { '=' });
+        try out.append_byte_alloc(allocator, if at + 2 < mem::len(credentials) { alphabet[c % 64] } else { '=' });
+        at = at + 3;
+    }
+    return move out;
+}
+
+fn clone_slice(allocator: Allocator, source: string::String, from: i64, to: i64) -> mem::Error!string::String {
+    let bytes = source.as_bytes();
+    return string::from_bytes_alloc(allocator, bytes[from..to]);
+}
+
+fn append_slice(allocator: Allocator, var out: string::String, source: string::String, from: i64, to: i64) -> mem::Error!void {
+    let bytes = source.as_bytes();
+    try out.append_bytes_alloc(allocator, bytes[from..to]);
+    return;
+}
+
+fn byte_at(source: string::String, at: i64) -> u8 {
+    let bytes = source.as_bytes();
+    return bytes[at];
+}

@@ -1,0 +1,253 @@
+import std::fs;
+import std::http;
+import std::io;
+import std::mem;
+import std::net;
+import std::string;
+
+const buffer_limit: i64 = 16777216;
+const chunk_size: i64 = 16384;
+
+struct Plan {
+    url: http::Url,
+    method: string::String,
+    headers: http::Headers,
+    body: string::String,
+    upload_path: string::String,
+    stdin: bool,
+    replayable: bool,
+    has_body: bool,
+    body_length: i64,
+}
+
+fn (move self: Plan) deinit(allocator: Allocator) -> void {
+    self.url.deinit(allocator);
+    self.method.deinit(allocator);
+    self.headers.deinit(allocator);
+    self.body.deinit(allocator);
+    self.upload_path.deinit(allocator);
+
+    return;
+}
+
+fn default_header(allocator: Allocator, options: Options, var headers: http::Headers, name: []u8, value: []u8) -> Failure!void {
+    if !headers.has(name) and !options.removed_headers.has(name) { try headers.add(allocator, name, value); }
+
+    return;
+}
+
+fn copy_headers(allocator: Allocator, headers: http::Headers) -> Failure!http::Headers {
+    var out = http::headers_new(allocator);
+    errdefer out.deinit(allocator);
+    for 0..headers.count() |index| {
+        if headers.at(index) |field| { try out.add(allocator, field.name.as_bytes(), field.value.as_bytes()); }
+    }
+    return move out;
+}
+
+fn make_plan(handle: Io, allocator: Allocator, options: Options) -> Failure!Plan {
+    let url = try http::parse_url(allocator, options.url.as_bytes());
+    errdefer url.deinit(allocator);
+    let headers = try copy_headers(allocator, options.headers);
+    var plan = Plan {
+        url: move url,
+        method: string::new_alloc(allocator), headers: move headers,
+        body: string::new_alloc(allocator), upload_path: string::new_alloc(allocator),
+        stdin: false, replayable: true, has_body: options.data.len() > 0, body_length: 0,
+    };
+    errdefer plan.deinit(allocator);
+    if plan.headers.has("Transfer-Encoding") { return AppError::InvalidOption; }
+    if options.method.len() > 0 {
+        try replace_text(allocator, var plan.method, options.method.as_bytes());
+    } else {
+        let method = if options.head { "HEAD" } else { if options.get { "GET" } else { if plan.has_body { "POST" } else { "GET" } } };
+        try replace_text(allocator, var plan.method, method);
+    }
+    try validate_method(plan.method.as_bytes());
+    try default_header(allocator, options, var plan.headers, "User-Agent", "kcurl/0.1.0");
+    try default_header(allocator, options, var plan.headers, "Accept", if options.json { "application/json" } else { "*/*" });
+    if options.compressed { try default_header(allocator, options, var plan.headers, "Accept-Encoding", "gzip, deflate"); }
+    if plan.has_body { try default_header(allocator, options, var plan.headers, "Content-Type", if options.json { "application/json" } else { "application/x-www-form-urlencoded" }); }
+    if options.data.len() == 1 and !options.get {
+        if options.data.at(0) |part| {
+            let value = part.value.as_bytes();
+            if part.kind == 2 and starts(value, "@") {
+                let path = value[1..mem::len(value)];
+                if equal(path, "-") { plan.stdin = true; plan.replayable = false; plan.body_length = -1; }
+                else {
+                    try replace_text(allocator, var plan.upload_path, path);
+                    let metadata = fs::metadata(handle, path) catch return AppError::InputFailed;
+                    if metadata.is_dir { return AppError::InputFailed; }
+                    plan.body_length = metadata.size;
+                }
+                return move plan;
+            }
+        }
+    }
+    for 0..options.data.len() |index| {
+        if options.data.at(index) |part| {
+            if index > 0 and !options.json { try plan.body.append_byte_alloc(allocator, '&'); }
+            let value = part.value.as_bytes();
+            if part.kind != 1 and starts(value, "@") {
+                let path = value[1..mem::len(value)];
+                let content = if equal(path, "-") {
+                    plan.replayable = false;
+                    try io::read_stdin_alloc(handle, allocator, mem::Limit::Bytes(buffer_limit))
+                } else { fs::read_file_alloc(handle, allocator, path, mem::Limit::Bytes(buffer_limit)) catch return AppError::InputFailed };
+                defer content.deinit(allocator);
+                let bytes = content.as_bytes();
+                if part.kind == 0 {
+                    for 0..mem::len(bytes) |byte_index| {
+                        let byte = bytes[byte_index];
+                        if byte != 10 and byte != 13 and byte != 0 { try plan.body.append_byte_alloc(allocator, byte); }
+                    }
+                } else { try plan.body.append_bytes_alloc(allocator, bytes); }
+            } else { try plan.body.append_bytes_alloc(allocator, value); }
+            if plan.body.len() > buffer_limit { return http::Error::BodyTooLarge; }
+        }
+    }
+    if options.get and plan.has_body {
+        if plan.body.len() > 0 {
+            let separator: u8 = if find_byte(plan.url.target.as_bytes(), '?', 0) == null { '?' } else { '&' };
+            try plan.url.target.append_byte_alloc(allocator, separator);
+            try plan.url.target.append_bytes_alloc(allocator, plan.body.as_bytes());
+        }
+        plan.body.clear();
+        plan.has_body = false;
+    }
+    plan.body_length = plan.body.len();
+    return move plan;
+}
+
+fn remote_filename(allocator: Allocator, url: http::Url) -> Failure!string::String {
+    let target = url.target.as_bytes();
+    let path = http::path_of(target);
+    var begin = 0;
+    for 0..mem::len(path) |index| { if path[index] == '/' { begin = index + 1; } }
+    var name = string::new_alloc(allocator);
+    errdefer name.deinit(allocator);
+    try http::percent_decode(allocator, path[begin..mem::len(path)], var name);
+    try validate_filename(name.as_bytes());
+    return move name;
+}
+
+fn redirect_status(status: i64) -> bool {
+    return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
+}
+
+fn redirect_plan(allocator: Allocator, var plan: Plan, status: i64, location: []u8) -> Failure!void {
+    let next = try http::resolve_url(allocator, plan.url, location);
+    defer next.deinit(allocator);
+    if !http::same_origin(plan.url, next) {
+        plan.headers.remove(allocator, "Authorization");
+        plan.headers.remove(allocator, "Proxy-Authorization");
+        plan.headers.remove(allocator, "Cookie");
+        plan.headers.remove(allocator, "Host");
+    }
+    if (status == 301 or status == 302 or status == 303) and !equal(plan.method.as_bytes(), "HEAD") {
+        try replace_text(allocator, var plan.method, "GET");
+        plan.has_body = false;
+        plan.body.clear();
+        plan.upload_path.clear();
+        plan.stdin = false;
+        plan.body_length = 0;
+        plan.headers.remove(allocator, "Content-Type");
+        plan.headers.remove(allocator, "Content-Length");
+        plan.headers.remove(allocator, "Transfer-Encoding");
+    } else if plan.has_body and !plan.replayable { return AppError::NonReplayableRedirect; }
+    try replace_text(allocator, var plan.url.scheme, next.scheme.as_bytes());
+    try replace_text(allocator, var plan.url.host, next.host.as_bytes());
+    try replace_text(allocator, var plan.url.target, next.target.as_bytes());
+    plan.url.port = next.port;
+    plan.url.secure = next.secure;
+
+    return;
+}
+
+fn resolve_override(allocator: Allocator, options: Options, url: http::Url) -> Failure!?net::SocketAddr {
+    var result: ?net::SocketAddr = null;
+    for 0..options.resolve.len() |index| {
+        if options.resolve.at(index) |entry| {
+            let bytes = entry.as_bytes();
+            let first = find_byte(bytes, ':', 0) orelse return AppError::InvalidOption;
+            let second = find_byte(bytes, ':', first + 1) orelse return AppError::InvalidOption;
+            let port = try decimal(bytes[first + 1..second]);
+            if port < 1 or port > 65535 { return AppError::InvalidOption; }
+            var address = string::new_alloc(allocator);
+            defer address.deinit(allocator);
+            let host = bytes[second + 1..mem::len(bytes)];
+            if mem::len(host) == 0 { return AppError::InvalidOption; }
+            if find_byte(host, ':', 0) != null and host[0] != '[' {
+                try address.append_byte_alloc(allocator, '[');
+                try address.append_bytes_alloc(allocator, host);
+                try address.append_byte_alloc(allocator, ']');
+            } else { try address.append_bytes_alloc(allocator, host); }
+            try address.append_byte_alloc(allocator, ':');
+            try append_number(allocator, var address, port);
+            let parsed = net::parse_socket_addr(address.as_bytes()) orelse return AppError::InvalidOption;
+            if http::equal_ascii_fold(bytes[0..first], url.host.as_bytes()) and port == url.port.get() {
+                if (options.family == net::AddressFamily::Ipv4 and parsed.family != net::IpFamily::Ipv4) or
+                    (options.family == net::AddressFamily::Ipv6 and parsed.family != net::IpFamily::Ipv6) { return net::Error::AddressNotFound; }
+                result = parsed;
+            }
+        }
+    }
+    return result;
+}
+
+struct UploadPosition { at: i64 }
+
+resource union Upload { Memory(UploadPosition), File(fs::File), Stdin }
+
+fn upload_open(handle: Io, plan: Plan) -> Failure!Upload {
+    if plan.stdin { return Upload::Stdin; }
+    if plan.upload_path.len() > 0 { return Upload::File(fs::open(handle, plan.upload_path.as_bytes()) catch return AppError::InputFailed); }
+    return Upload::Memory(UploadPosition { at: 0 });
+}
+
+fn (move self: Upload) deinit() -> void {
+    match self { File(file) => file.deinit(), Memory(_) => {}, Stdin => {}, }
+    return;
+}
+
+fn (var self: Upload) read(handle: Io, allocator: Allocator, plan: Plan, var out: string::String) -> Failure!i64 {
+    out.clear();
+    match self {
+        Memory(position) => {
+            let at = position.at;
+            let bytes = plan.body.as_bytes();
+            let end = if at + chunk_size > mem::len(bytes) { mem::len(bytes) } else { at + chunk_size };
+            try out.append_bytes_alloc(allocator, bytes[at..end]);
+            position.at = end;
+            return out.len();
+        },
+        File(file) => {
+            var buffer = [16384]u8{};
+            let count = file.read(handle, var buffer.as_mut_bytes()) catch return AppError::InputFailed;
+            let bytes = buffer.as_bytes();
+            try out.append_bytes_alloc(allocator, bytes[0..count]);
+            return count;
+        },
+        Stdin => {
+            var buffer = [16384]u8{};
+            let count = try io::read_stdin_some(handle, var buffer.as_mut_bytes());
+            let bytes = buffer.as_bytes();
+            try out.append_bytes_alloc(allocator, bytes[0..count]);
+            return count;
+        },
+    }
+}
+
+fn validate_method(method: []u8) -> AppError!void {
+    for 0..mem::len(method) |index| {
+        let byte = method[index];
+        if !(byte >= 'A' and byte <= 'Z') and !(byte >= 'a' and byte <= 'z') and byte != '-' { return AppError::InvalidOption; }
+    }
+    return;
+}
+
+fn validate_filename(bytes: []u8) -> AppError!void {
+    if mem::len(bytes) == 0 or equal(bytes, ".") or equal(bytes, "..") { return AppError::UnsafeFilename; }
+    for 0..mem::len(bytes) |byte_index| { let byte = bytes[byte_index]; if byte < 32 or byte == 127 or byte == '/' or byte == '\\' or byte == ':' { return AppError::UnsafeFilename; } }
+    return;
+}

@@ -1,0 +1,163 @@
+import std::array;
+import std::http;
+import std::io;
+import std::mem;
+import std::string;
+import std::time;
+import std::tls;
+
+fn execute(handle: Io, allocator: Allocator, options: Options) -> Failure!u8 {
+    var metrics = metrics_new(handle, allocator);
+    defer metrics.deinit(allocator);
+    let validate_format = try format_write_out(allocator, options.write_out.as_bytes(), metrics);
+    validate_format.deinit(allocator);
+    let result = transfer(handle, allocator, options, var metrics);
+    metrics.total = time::monotonic_micros(handle) - metrics.start;
+    let formatted = try format_write_out(allocator, options.write_out.as_bytes(), metrics);
+    defer formatted.deinit(allocator);
+    io::write_stdout(handle, formatted.as_bytes()) catch return AppError::OutputFailed;
+    try result;
+    if (options.fail or options.fail_body) and metrics.status >= 400 { return AppError::HttpFailed; }
+    return 0;
+}
+
+fn transfer(handle: Io, allocator: Allocator, options: Options, var metrics: Metrics) -> Failure!void {
+    var limits = http::default_limits();
+    limits.connect_millis = options.connect_millis;
+    limits.read_head_millis = 0;
+    limits.read_body_millis = 0;
+    limits.write_millis = 0;
+    if options.max_millis > 0 { limits.deadline = time::after(handle, time::millis(options.max_millis)); }
+    var plan = try make_plan(handle, allocator, options);
+    defer plan.deinit(allocator);
+    let roots = try trusted_roots(handle, allocator, options, plan.url.secure);
+    defer roots.deinit(allocator);
+    let filename = if options.remote_name { try remote_filename(allocator, plan.url) } else { try options.output.clone_alloc(allocator) };
+    defer filename.deinit(allocator);
+    var output = try sink_open(handle, filename.as_bytes());
+    errdefer output.deinit();
+    var dump = if options.dump_header.len() > 0 { try sink_open(handle, options.dump_header.as_bytes()) } else { Sink::Discard };
+    errdefer dump.deinit();
+    while true {
+        let effective = try absolute_url(allocator, plan.url);
+        defer effective.deinit(allocator);
+        try replace_text(allocator, var metrics.effective, effective.as_bytes());
+        try replace_text(allocator, var metrics.scheme, plan.url.scheme.as_bytes());
+        clear_connection_metrics(var metrics);
+        var connection = try connect_transport(handle, allocator, options, plan, roots, limits, var metrics);
+        defer connection.deinit(allocator);
+        let info = try connection.info(allocator);
+        defer info.deinit(allocator);
+        try metrics.info.copy_from(allocator, info);
+        if options.verbose { try trace_connection(handle, allocator, metrics, info); }
+        let headers = try request_headers(allocator, plan, options, connection.version());
+        defer headers.deinit(allocator);
+        if options.verbose { try trace_request(handle, allocator, plan, connection.version(), headers); }
+        try connection.start(handle, allocator, plan, headers);
+        if plan.has_body {
+            var upload = try upload_open(handle, plan);
+            defer upload.deinit();
+            var chunk = string::new_alloc(allocator);
+            defer chunk.deinit(allocator);
+            var sent = 0;
+            while try upload.read(handle, allocator, plan, var chunk) > 0 {
+                try check_time(handle, limits.deadline);
+                sent = sent + chunk.len();
+                if plan.body_length >= 0 and sent > plan.body_length { return AppError::InputFailed; }
+                try connection.upload(handle, allocator, chunk.as_bytes(), false);
+            }
+            if plan.body_length >= 0 and sent != plan.body_length { return AppError::InputFailed; }
+            try connection.upload(handle, allocator, "", true);
+        }
+        let head = try connection.receive(handle, allocator, plan, limits);
+        defer head.deinit(allocator);
+        metrics.starttransfer = time::monotonic_micros(handle) - metrics.start;
+        metrics.status = head.response.status;
+        try replace_text(allocator, var metrics.version, http_version(head.response.version));
+        let rendered = try response_text(allocator, head.response, "");
+        defer rendered.deinit(allocator);
+        if options.include { try output.write(handle, rendered.as_bytes()); }
+        try dump.write(handle, rendered.as_bytes());
+        if options.verbose {
+            let trace = try response_text(allocator, head.response, "< ");
+            defer trace.deinit(allocator);
+            try io::write_stderr(handle, trace.as_bytes());
+        }
+        if options.location and redirect_status(head.response.status) {
+            if head.response.headers.find("Location") |location| {
+                if metrics.redirects >= options.max_redirects { return AppError::TooManyRedirects; }
+                try redirect_plan(allocator, var plan, head.response.status, location.value.as_bytes());
+                metrics.redirects = metrics.redirects + 1;
+                continue;
+            }
+        }
+        if !options.head and !(options.fail and head.response.status >= 400) {
+            try download(handle, allocator, options, var connection, head, var output, var metrics, limits);
+        }
+        break;
+    }
+    try output.close(handle);
+    try dump.close(handle);
+
+    return;
+}
+
+fn request_headers(allocator: Allocator, plan: Plan, options: Options, version: []u8) -> Failure!http::Headers {
+    var headers = try copy_headers(allocator, plan.headers);
+    errdefer headers.deinit(allocator);
+    if equal(version, "1.1") {
+        var authority = string::new_alloc(allocator);
+        defer authority.deinit(allocator);
+        try plan.url.authority(allocator, var authority);
+        try default_header(allocator, options, var headers, "Host", authority.as_bytes());
+        try default_header(allocator, options, var headers, "Connection", "close");
+    } else { headers.remove(allocator, "Connection"); headers.remove(allocator, "Transfer-Encoding"); }
+    if plan.has_body {
+        if plan.body_length >= 0 and !options.removed_headers.has("Content-Length") {
+            if headers.has("Content-Length") {
+                let declared = (try response_length(headers)) orelse return AppError::InvalidOption;
+                if declared != plan.body_length { return AppError::InvalidOption; }
+            }
+            var length = string::new_alloc(allocator);
+            defer length.deinit(allocator);
+            try append_number(allocator, var length, plan.body_length);
+            try headers.set(allocator, "Content-Length", length.as_bytes());
+        } else {
+            headers.remove(allocator, "Content-Length");
+            if equal(version, "1.1") { try headers.set(allocator, "Transfer-Encoding", "chunked"); }
+        }
+    }
+    return move headers;
+}
+
+fn download(handle: Io, allocator: Allocator, options: Options, var connection: Transport, head: http::ResponseHead, var output: Sink, var metrics: Metrics, limits: http::Limits) -> Failure!void {
+    var chunk = string::new_alloc(allocator);
+    defer chunk.deinit(allocator);
+    var encoded = string::new_alloc(allocator);
+    defer encoded.deinit(allocator);
+    let decode = options.compressed and head.response.headers.has("Content-Encoding");
+    var ended = head.end_stream;
+    while !ended {
+        try check_time(handle, limits.deadline);
+        ended = try connection.read(handle, allocator, var chunk);
+        metrics.downloaded = metrics.downloaded + chunk.len();
+        if decode {
+            if encoded.len() + chunk.len() > buffer_limit { return http::Error::BodyTooLarge; }
+            try encoded.append_bytes_alloc(allocator, chunk.as_bytes());
+        } else { try output.write(handle, chunk.as_bytes()); }
+    }
+    if decode {
+        let body = try http::decode_body(allocator, head.response.headers, encoded.as_bytes(), mem::Limit::Bytes(buffer_limit));
+        defer body.deinit(allocator);
+        try output.write(handle, body.as_bytes());
+    }
+
+    return;
+}
+
+fn trusted_roots(handle: Io, allocator: Allocator, options: Options, secure: bool) -> Failure!array::Array<string::String> {
+    if options.insecure { return array::new_alloc<string::String>(allocator); }
+    if options.cacert.len() > 0 { return tls::load_roots_pem_file(handle, allocator, options.cacert.as_bytes()) catch return AppError::CertificateFailed; }
+    if secure or options.location { return tls::system_roots(handle, allocator) catch return AppError::CertificateFailed; }
+    return array::new_alloc<string::String>(allocator);
+}

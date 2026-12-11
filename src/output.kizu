@@ -1,0 +1,271 @@
+import std::crypto::x509;
+import std::fs;
+import std::http;
+import std::io;
+import std::mem;
+import std::net;
+import std::string;
+import std::time;
+import std::tls;
+
+resource union Sink { Stdout, File(fs::File), Discard }
+
+fn sink_open(handle: Io, path: []u8) -> Failure!Sink {
+    if mem::len(path) == 0 or equal(path, "-") { return Sink::Stdout; }
+    return Sink::File(fs::create(handle, path) catch return AppError::OutputFailed);
+}
+
+fn (move self: Sink) deinit() -> void {
+    match self { File(file) => file.deinit(), Stdout => {}, Discard => {}, }
+    return;
+}
+
+fn (var self: Sink) write(handle: Io, bytes: []u8) -> Failure!void {
+    match self {
+        Stdout => { io::write_stdout(handle, bytes) catch return AppError::OutputFailed; },
+        File(file) => { file.write_all(handle, bytes) catch return AppError::OutputFailed; },
+        Discard => {},
+    }
+
+    return;
+}
+
+fn (move self: Sink) close(handle: Io) -> Failure!void {
+    match self { File(file) => { file.close(handle) catch return AppError::OutputFailed; }, Stdout => {}, Discard => {}, }
+
+    return;
+}
+
+struct Metrics {
+    start: i64,
+    namelookup: i64,
+    connect: i64,
+    appconnect: i64,
+    starttransfer: i64,
+    total: i64,
+    downloaded: i64,
+    redirects: i64,
+    status: i64,
+    version: string::String,
+    effective: string::String,
+    remote_ip: string::String,
+    remote_port: i64,
+    scheme: string::String,
+    info: tls::ConnectionInfo,
+}
+
+fn metrics_new(handle: Io, allocator: Allocator) -> Metrics {
+    return Metrics {
+        start: time::monotonic_micros(handle), namelookup: 0, connect: 0, appconnect: 0, starttransfer: 0, total: 0,
+        downloaded: 0, redirects: 0, status: 0, version: string::new_alloc(allocator),
+        effective: string::new_alloc(allocator), remote_ip: string::new_alloc(allocator), remote_port: 0,
+        scheme: string::new_alloc(allocator), info: tls::empty_connection_info(allocator),
+    };
+}
+
+fn (move self: Metrics) deinit(allocator: Allocator) -> void {
+    self.version.deinit(allocator);
+    self.effective.deinit(allocator);
+    self.remote_ip.deinit(allocator);
+    self.scheme.deinit(allocator);
+    self.info.deinit(allocator);
+
+    return;
+}
+
+fn http_version(version: http::Version) -> []u8 {
+    return match version { Http10 => "1.0", Http11 => "1.1", Http2 => "2", Http3 => "3", };
+}
+
+fn group_name(group: ?tls::NamedGroup) -> []u8 {
+    if group |value| { return match value { X25519 => "X25519", X25519MLKEM768 => "X25519MLKEM768", }; }
+    return "";
+}
+
+fn cipher_name(cipher: ?tls::CipherSuite) -> []u8 {
+    if cipher |value| { return match value { Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256", Chacha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256", }; }
+    return "";
+}
+
+fn absolute_url(allocator: Allocator, url: http::Url) -> Failure!string::String {
+    var out = try string::from_bytes_alloc(allocator, url.scheme.as_bytes());
+    errdefer out.deinit(allocator);
+    try out.append_bytes_alloc(allocator, "://");
+    try url.authority(allocator, var out);
+    try out.append_bytes_alloc(allocator, url.target.as_bytes());
+    return move out;
+}
+
+fn set_peer(allocator: Allocator, var metrics: Metrics, peer: net::SocketAddr) -> Failure!void {
+    region r(mem::page_backing()) {
+        let address = peer.to_string(var r);
+        let bytes = address.as_bytes();
+        if starts(bytes, "[") {
+            let end = find_byte(bytes, ']', 0) orelse mem::len(bytes);
+            try replace_text(allocator, var metrics.remote_ip, bytes[1..end]);
+        } else {
+            let end = find_byte(bytes, ':', 0) orelse mem::len(bytes);
+            try replace_text(allocator, var metrics.remote_ip, bytes[0..end]);
+        }
+    }
+    metrics.remote_port = cast<i64>(peer.port);
+
+    return;
+}
+
+fn response_text(allocator: Allocator, response: http::ClientResponse, prefix: []u8) -> Failure!string::String {
+    var text = try string::from_bytes_alloc(allocator, prefix);
+    errdefer text.deinit(allocator);
+    try text.append_bytes_alloc(allocator, "HTTP/");
+    try text.append_bytes_alloc(allocator, http_version(response.version));
+    try text.append_byte_alloc(allocator, ' ');
+    try append_number(allocator, var text, response.status);
+    if response.reason.len() > 0 { try text.append_byte_alloc(allocator, ' '); try text.append_bytes_alloc(allocator, response.reason.as_bytes()); }
+    try crlf(allocator, var text);
+    for 0..response.headers.count() |index| {
+        if response.headers.at(index) |field| {
+            try text.append_bytes_alloc(allocator, prefix);
+            try text.append_bytes_alloc(allocator, field.name.as_bytes());
+            try text.append_bytes_alloc(allocator, ": ");
+            try text.append_bytes_alloc(allocator, field.value.as_bytes());
+            try crlf(allocator, var text);
+        }
+    }
+    try text.append_bytes_alloc(allocator, prefix);
+    try crlf(allocator, var text);
+    return move text;
+}
+
+fn trace_connection(handle: Io, allocator: Allocator, metrics: Metrics, info: tls::ConnectionInfo) -> Failure!void {
+    var text = try string::from_bytes_alloc(allocator, "* Connected to ");
+    defer text.deinit(allocator);
+    try text.append_bytes_alloc(allocator, metrics.remote_ip.as_bytes());
+    try text.append_bytes_alloc(allocator, " port ");
+    try append_number(allocator, var text, metrics.remote_port);
+    try text.append_byte_alloc(allocator, 10);
+    if info.cipher_suite != null {
+        if info.alpn.len() > 0 {
+            try text.append_bytes_alloc(allocator, "* ALPN: server accepted ");
+            try text.append_bytes_alloc(allocator, info.alpn.as_bytes());
+            try text.append_byte_alloc(allocator, 10);
+        }
+        try text.append_bytes_alloc(allocator, "* TLSv1.3, cipher ");
+        try text.append_bytes_alloc(allocator, cipher_name(info.cipher_suite));
+        try text.append_bytes_alloc(allocator, ", group ");
+        try text.append_bytes_alloc(allocator, group_name(info.negotiated_group));
+        try text.append_byte_alloc(allocator, 10);
+        if info.peer_cert_der.len() > 0 {
+            let der = info.peer_cert_der.as_bytes();
+            let cert = try x509::parse(der);
+            try text.append_bytes_alloc(allocator, "* Server certificate: subject CN=");
+            try text.append_bytes_alloc(allocator, cert.subject_common_name() orelse "(no CN)");
+            try text.append_bytes_alloc(allocator, " issuer CN=");
+            try text.append_bytes_alloc(allocator, cert.issuer_common_name() orelse "(no CN)");
+            try text.append_byte_alloc(allocator, 10);
+        }
+    }
+    try io::write_stderr(handle, text.as_bytes());
+
+    return;
+}
+
+fn trace_request(handle: Io, allocator: Allocator, plan: Plan, version: []u8, headers: http::Headers) -> Failure!void {
+    var text = try string::from_bytes_alloc(allocator, "> ");
+    defer text.deinit(allocator);
+    try text.append_bytes_alloc(allocator, plan.method.as_bytes());
+    try text.append_byte_alloc(allocator, ' ');
+    try text.append_bytes_alloc(allocator, plan.url.target.as_bytes());
+    try text.append_bytes_alloc(allocator, " HTTP/");
+    try text.append_bytes_alloc(allocator, version);
+    try crlf(allocator, var text);
+    for 0..headers.count() |index| {
+        if headers.at(index) |field| {
+            try text.append_bytes_alloc(allocator, "> ");
+            try text.append_bytes_alloc(allocator, field.name.as_bytes());
+            try text.append_bytes_alloc(allocator, ": ");
+            try text.append_bytes_alloc(allocator, field.value.as_bytes());
+            try crlf(allocator, var text);
+        }
+    }
+    try io::write_stderr(handle, text.as_bytes());
+
+    return;
+}
+
+fn append_seconds(allocator: Allocator, var out: string::String, micros: i64) -> Failure!void {
+    try append_number(allocator, var out, micros / 1000000);
+    try out.append_byte_alloc(allocator, '.');
+    var divisor = 100000;
+    while divisor > 0 {
+        try out.append_byte_alloc(allocator, cast<u8>(48 + (micros / divisor) % 10));
+        divisor = divisor / 10;
+    }
+
+    return;
+}
+
+fn write_variable(allocator: Allocator, var out: string::String, name: []u8, metrics: Metrics) -> Failure!void {
+    if equal(name, "http_code") or equal(name, "response_code") {
+        if metrics.status < 100 { try out.append_bytes_alloc(allocator, "00"); }
+        try append_number(allocator, var out, metrics.status);
+    }
+    else if equal(name, "http_version") { try out.append_bytes_alloc(allocator, metrics.version.as_bytes()); }
+    else if equal(name, "size_download") { try append_number(allocator, var out, metrics.downloaded); }
+    else if equal(name, "num_redirects") { try append_number(allocator, var out, metrics.redirects); }
+    else if equal(name, "url_effective") { try out.append_bytes_alloc(allocator, metrics.effective.as_bytes()); }
+    else if equal(name, "remote_ip") { try out.append_bytes_alloc(allocator, metrics.remote_ip.as_bytes()); }
+    else if equal(name, "remote_port") { try append_number(allocator, var out, metrics.remote_port); }
+    else if equal(name, "scheme") { try out.append_bytes_alloc(allocator, metrics.scheme.as_bytes()); }
+    else if equal(name, "tls_group") { try out.append_bytes_alloc(allocator, group_name(metrics.info.negotiated_group)); }
+    else if equal(name, "tls_cipher") { try out.append_bytes_alloc(allocator, cipher_name(metrics.info.cipher_suite)); }
+    else if equal(name, "alpn") { try out.append_bytes_alloc(allocator, metrics.info.alpn.as_bytes()); }
+    else if equal(name, "time_namelookup") { try append_seconds(allocator, var out, metrics.namelookup); }
+    else if equal(name, "time_connect") { try append_seconds(allocator, var out, metrics.connect); }
+    else if equal(name, "time_appconnect") { try append_seconds(allocator, var out, metrics.appconnect); }
+    else if equal(name, "time_starttransfer") { try append_seconds(allocator, var out, metrics.starttransfer); }
+    else if equal(name, "time_total") { try append_seconds(allocator, var out, metrics.total); }
+    else { return AppError::InvalidOption; }
+
+    return;
+}
+
+fn format_write_out(allocator: Allocator, format: []u8, metrics: Metrics) -> Failure!string::String {
+    var out = string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    var index = 0;
+    while index < mem::len(format) {
+        let byte = format[index];
+        if byte == '%' and index + 1 < mem::len(format) and format[index + 1] == '{' {
+            let end = find_byte(format, '}', index + 2) orelse return AppError::InvalidOption;
+            try write_variable(allocator, var out, format[index + 2..end], metrics);
+            index = end + 1;
+        } else if byte == '%' and index + 1 < mem::len(format) and format[index + 1] == '%' {
+            try out.append_byte_alloc(allocator, '%');
+            index = index + 2;
+        } else if byte == '\\' and index + 1 < mem::len(format) {
+            let next = format[index + 1];
+            if next == 'n' or next == 't' or next == 'r' or next == '\\' {
+                try out.append_byte_alloc(allocator, if next == 'n' { 10 } else { if next == 't' { 9 } else { if next == 'r' { 13 } else { 92 } } });
+                index = index + 2;
+            } else { try out.append_byte_alloc(allocator, byte); index = index + 1; }
+        } else { try out.append_byte_alloc(allocator, byte); index = index + 1; }
+    }
+    return move out;
+}
+
+fn clear_connection_metrics(var metrics: Metrics) -> void {
+    metrics.namelookup = 0;
+    metrics.connect = 0;
+    metrics.appconnect = 0;
+    metrics.starttransfer = 0;
+    metrics.downloaded = 0;
+    metrics.status = 0;
+    metrics.remote_port = 0;
+    metrics.version.clear();
+    metrics.remote_ip.clear();
+    metrics.info.alpn.clear();
+    metrics.info.peer_cert_der.clear();
+    metrics.info.cipher_suite = null;
+    metrics.info.negotiated_group = null;
+    return;
+}

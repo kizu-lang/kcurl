@@ -1,0 +1,60 @@
+import std::array;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+
+fn main() -> io::Error!process::ExitStatus {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var options = options_new(allocator);
+    defer options.deinit(allocator);
+    if run_cli(handle, allocator, var options) |code| {
+        return process::ExitStatus::Specific(code);
+    } else |failure| {
+        let code = failure_code(failure);
+        if !options.silent or options.show_error {
+            try io::write_stderr(handle, "kcurl: ");
+            try io::write_stderr_line(handle, failure_message(failure));
+        }
+        return process::ExitStatus::Specific(code);
+    }
+}
+
+fn run_cli(handle: Io, allocator: Allocator, var options: Options) -> Failure!u8 {
+    var arguments = array::new_alloc<string::String>(allocator);
+    defer arguments.deinit(allocator);
+    for 0..process::arg_count() |index| {
+        let argument = try string::from_bytes_alloc(allocator, try process::arg(index));
+        errdefer argument.deinit(allocator);
+        try arguments.push_alloc(allocator, move argument);
+    }
+    try parse_arguments(allocator, arguments, var options);
+    if options.version {
+        try io::write_stdout_line(handle, "kcurl 0.1.0 (Kizu v0.33.1) — 0 C, 0 OpenSSL, 0 libcurl, 0 nghttp2, 0 ngtcp2");
+        try io::write_stdout_line(handle, "Protocols: http/1.1 http/2 http/3");
+        try io::write_stdout_line(handle, "TLS 1.3 (X25519MLKEM768, X25519)");
+        return 0;
+    }
+    if options.help { try print_help(handle); return 0; }
+    return execute(handle, allocator, options);
+}
+
+fn print_help(handle: Io) -> io::Error!void {
+    try io::write_stdout_line(handle, "Usage: kcurl [options] URL");
+    try io::write_stdout_line(handle, "  -X, --request METHOD      -H, --header LINE       -d, --data DATA");
+    try io::write_stdout_line(handle, "      --data-raw DATA          --data-binary DATA      --json DATA");
+    try io::write_stdout_line(handle, "  -G, --get                -I, --head              -u, --user USER:PASS");
+    try io::write_stdout_line(handle, "  -A, --user-agent TEXT    -e, --referer URL");
+    try io::write_stdout_line(handle, "      --http1.1 --http2 --http2-prior-knowledge --http3 --http3-only");
+    try io::write_stdout_line(handle, "      --pqc --group x25519mlkem768|x25519 --cacert FILE -k, --insecure");
+    try io::write_stdout_line(handle, "  -4, --ipv4               -6, --ipv6                  --resolve HOST:PORT:ADDR");
+    try io::write_stdout_line(handle, "  -L, --location               --max-redirs N          --compressed");
+    try io::write_stdout_line(handle, "  -o, --output FILE        -O, --remote-name       -D, --dump-header FILE");
+    try io::write_stdout_line(handle, "  -i, --include            -v, --verbose           -w, --write-out FORMAT");
+    try io::write_stdout_line(handle, "  -s, --silent             -S, --show-error        -f, --fail --fail-with-body");
+    try io::write_stdout_line(handle, "      --connect-timeout SECONDS  -m, --max-time SECONDS");
+    try io::write_stdout_line(handle, "  -h, --help               -V, --version");
+
+    return;
+}

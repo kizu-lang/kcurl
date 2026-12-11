@@ -1,0 +1,127 @@
+name: release
+
+on:
+  pull_request:
+  push:
+    branches: [main, feat/kcurl-v0.1.0]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  KIZU_VERSION: v0.33.1
+  KIZU_DARWIN_ARM64_SHA256: 972fec7bf61f1781c2a829763ed54666a561fd07cce7586ed73527b71a4f3864
+  KIZU_LINUX_AMD64_SHA256: 93241a89072df432be456d90b9c69e464a4706555123472b0cf1e68003b4bddc
+  KIZU_LINUX_ARM64_SHA256: 719df9bc9d14b4ec4a7591690c5f69b132efa1218940df85b8773a790ad305d7
+  KIZU_WINDOWS_AMD64_SHA256: 65e7c2c5b48d63556d39b87b7542b3f6fd8c2c2023d78efbe403b6954e3792ca
+  LLVM_MINGW: "20261020"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-15
+          - target: linux-amd64
+            os: ubuntu-latest
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+          - target: windows-amd64
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Windows linker
+        if: matrix.target == 'windows-amd64'
+        run: |
+          set -eu
+          name="llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64"
+          curl -fLSs --retry 3 -o "$RUNNER_TEMP/$name.tar.xz" "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/$name.tar.xz"
+          echo "55064b60b991a1e1e8090b8c2f84e82b22cfe5903d12c159d65064cf5e8ae335  $RUNNER_TEMP/$name.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+      - name: Native verification
+        if: matrix.target != 'windows-amd64'
+        run: scripts/check.sh
+      - name: Windows cross-build
+        if: matrix.target == 'windows-amd64'
+        run: scripts/check.sh --cross-windows
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'devel' }}
+        run: |
+          python3 scripts/package.py "$RELEASE_VERSION" "$TARGET"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kcurl-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.target == 'windows-amd64'
+        with:
+          name: windows-tests
+          include-hidden-files: true
+          path: .artifacts/*.exe
+          if-no-files-found: error
+
+  smoke-windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-tests
+          path: .artifacts
+      - name: Verify official Windows toolchain
+        shell: pwsh
+        run: |
+          $Archive = "kizu-$env:KIZU_VERSION-windows-amd64.zip"
+          $Path = Join-Path $env:RUNNER_TEMP $Archive
+          Invoke-WebRequest "https://github.com/kizu-lang/kizu/releases/download/$env:KIZU_VERSION/$Archive" -OutFile $Path
+          if ((Get-FileHash -Algorithm SHA256 $Path).Hash -ne $env:KIZU_WINDOWS_AMD64_SHA256) { throw 'Kizu checksum mismatch' }
+          Expand-Archive $Path -DestinationPath $env:RUNNER_TEMP
+          & "$env:RUNNER_TEMP/kizu-$env:KIZU_VERSION-windows-amd64/bin/kizu.exe" version
+          if ($LASTEXITCODE -ne 0) { throw 'Kizu version failed' }
+      - name: Run unit and loopback tests
+        shell: pwsh
+        run: |
+          & .artifacts/kcurl.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Version failed' }
+          & .artifacts/unit-tests.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed' }
+          python scripts/loopback.py --binary .artifacts/kcurl.exe --server .artifacts/loopback-server.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Loopback tests failed' }
+          & ./tests/install.ps1
+
+  publish:
+    needs: [build, smoke-windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: kcurl-*
+          merge-multiple: true
+          path: dist
+      - name: Publish verified archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" *.tar.gz *.zip SHA256SUMS.txt --title "$GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"

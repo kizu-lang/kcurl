@@ -1,0 +1,230 @@
+import std::array;
+import std::http;
+import std::http::h2;
+import std::http::h3;
+import std::mem;
+import std::net;
+import std::quic;
+import std::string;
+import std::time;
+import std::tls;
+
+resource struct H2Transport { client: h2::ClientConnection, id: h2::StreamId }
+
+resource struct H3Transport { client: h3::ClientConnection, id: quic::QuicStreamId }
+
+resource union Transport { Http1(Http1), Http2(H2Transport), Http3(H3Transport) }
+
+fn (move self: Transport) deinit(allocator: Allocator) -> void {
+    match self { Http1(client) => client.deinit(allocator), Http2(open) => open.client.deinit(allocator), Http3(open) => open.client.deinit(allocator), }
+
+    return;
+}
+
+fn (self: Transport) version() -> []u8 { return match self { Http1(_) => "1.1", Http2(_) => "2", Http3(_) => "3", }; }
+
+fn (self: Transport) info(allocator: Allocator) -> Failure!tls::ConnectionInfo {
+    return match self {
+        Http1(client) => try client.wire.info(allocator),
+        Http2(open) => try open.client.connection_info(allocator),
+        Http3(open) => try open.client.connection_info(allocator),
+    };
+}
+
+fn (var self: Transport) start(handle: Io, allocator: Allocator, plan: Plan, headers: http::Headers) -> Failure!void {
+    match self {
+        Http1(client) => try client.send_head(handle, allocator, plan, headers),
+        Http2(open) => { open.id = try open.client.open_stream(handle, allocator, plan.method.as_bytes(), plan.url, headers, !plan.has_body); },
+        Http3(open) => { open.id = try open.client.open_stream(handle, allocator, plan.method.as_bytes(), plan.url, headers, !plan.has_body); },
+    }
+
+    return;
+}
+
+fn (var self: Transport) upload(handle: Io, allocator: Allocator, bytes: []u8, end: bool) -> Failure!void {
+    match self {
+        Http1(client) => { let chunked = client.upload_chunked; try client.write_body(handle, allocator, bytes, chunked); },
+        Http2(open) => {
+            var at = 0;
+            while at < mem::len(bytes) or end {
+                let count = try open.client.write_stream_body(handle, allocator, open.id, bytes[at..mem::len(bytes)], end);
+                at = at + count;
+                if at == mem::len(bytes) { break; }
+                if count == 0 { return http::Error::Incomplete; }
+            }
+        },
+        Http3(open) => {
+            var at = 0;
+            while at < mem::len(bytes) or end {
+                let count = try open.client.write_stream_body(handle, allocator, open.id, bytes[at..mem::len(bytes)], end);
+                at = at + count;
+                if at == mem::len(bytes) { break; }
+                if count == 0 { return http::Error::Incomplete; }
+            }
+        },
+    }
+
+    return;
+}
+
+fn (var self: Transport) receive(handle: Io, allocator: Allocator, plan: Plan, limits: http::Limits) -> Failure!http::ResponseHead {
+    return match self {
+        Http1(client) => http::ResponseHead { response: try client.receive(handle, allocator, plan.method.as_bytes(), limits), end_stream: client.ended },
+        Http2(open) => try open.client.wait_response_head(handle, allocator, open.id),
+        Http3(open) => try open.client.wait_response_head(handle, allocator, open.id),
+    };
+}
+
+fn (var self: Transport) read(handle: Io, allocator: Allocator, var out: string::String) -> Failure!bool {
+    out.clear();
+    return match self {
+        Http1(client) => try client.read_body(handle, allocator, var out),
+        Http2(open) => { let read = try open.client.read_stream_body(handle, allocator, open.id, var out, chunk_size); read.end_stream },
+        Http3(open) => { let read = try open.client.read_stream_body(handle, allocator, open.id, var out, chunk_size); read.end_stream },
+    };
+}
+
+fn check_time(handle: Io, deadline: ?time::Instant) -> Failure!void {
+    if deadline |at| { if !time::now(handle).before(at) { return net::Error::TimedOut; } }
+
+    return;
+}
+
+fn h2_options(options: Options, limits: http::Limits) -> h2::ClientConfig {
+    var config = h2::default_client_config();
+    config.group = options.group;
+    config.danger_skip_certificate_verification = options.insecure;
+    config.deadline = limits.deadline;
+    config.connect_millis = options.connect_millis;
+    config.idle_millis = 0;
+    config.dos.read_head_millis = 0;
+    config.max_queued_upload = chunk_size;
+    return config;
+}
+
+fn offer(allocator: Allocator, var config: tls::ClientConfig, name: []u8) -> Failure!void {
+    let protocol = try string::from_bytes_alloc(allocator, name);
+    errdefer protocol.deinit(allocator);
+    try config.alpn_protocols.push_alloc(allocator, move protocol);
+
+    return;
+}
+
+fn connect_tcp(
+    handle: Io, allocator: Allocator, options: Options, plan: Plan, roots: array::Array<string::String>,
+    peers: array::Array<net::SocketAddr>, limits: http::Limits, var metrics: Metrics
+) -> Failure!Transport {
+    let deadline = limits.connect_deadline(handle);
+    for 0..peers.len() |index| {
+        let peer = peers.get(index) orelse continue;
+        try check_time(handle, deadline);
+        if net::tcp_connect_addr_before(handle, peer, candidate_deadline(handle, deadline, peers.len() - index)) |socket| {
+            errdefer socket.deinit();
+            metrics.connect = time::monotonic_micros(handle) - metrics.start;
+            try set_peer(allocator, var metrics, peer);
+            let config = h2_options(options, limits);
+            if !plan.url.secure {
+                if options.protocol == Protocol::H2Prior or options.protocol == Protocol::Http2 {
+                    return Transport::Http2(H2Transport { client: try h2::take_h2c(handle, allocator, move socket, config), id: 1 });
+                }
+                var wire = Wire::Plain(move socket);
+                wire.deadlines(limits.deadline);
+                return Transport::Http1(http1_new(allocator, move wire));
+            }
+            var policy = tls::default_client_config(allocator);
+            defer policy.deinit(allocator);
+            policy.preferred_group = options.group;
+            policy.danger_skip_certificate_verification = options.insecure;
+            if options.protocol != Protocol::Http11 { try offer(allocator, var policy, "h2"); }
+            if options.protocol != Protocol::H2Prior { try offer(allocator, var policy, "http/1.1"); }
+            let secure = try tls::take_client_config_before(handle, allocator, move socket, plan.url.host.as_bytes(), roots,
+                time::unix_millis(handle) / 1000, tls::system_entropy(), policy, deadline);
+            errdefer secure.deinit(allocator);
+            metrics.appconnect = time::monotonic_micros(handle) - metrics.start;
+            var negotiated_h2 = false;
+            if secure.alpn() |protocol| { negotiated_h2 = equal(protocol.as_bytes(), "h2"); }
+            if negotiated_h2 { return Transport::Http2(H2Transport { client: try h2::take_tls(handle, allocator, move secure, config), id: 1 }); }
+            if options.protocol == Protocol::H2Prior { return http::Error::UnsupportedVersion; }
+            var wire = Wire::Secure(move secure);
+            wire.deadlines(limits.deadline);
+            return Transport::Http1(http1_new(allocator, move wire));
+        } else |failure| { if index + 1 == peers.len() { return failure; } }
+    }
+    return net::Error::ConnectionRefused;
+}
+
+fn connect_h3(
+    handle: Io, allocator: Allocator, options: Options, plan: Plan, roots: array::Array<string::String>,
+    peers: array::Array<net::SocketAddr>, limits: http::Limits, var metrics: Metrics
+) -> Failure!Transport {
+    if !plan.url.secure { return http::Error::UnsupportedVersion; }
+    var authority = string::new_alloc(allocator);
+    defer authority.deinit(allocator);
+    try plan.url.authority(allocator, var authority);
+    let deadline = limits.connect_deadline(handle);
+    for 0..peers.len() |index| {
+        let peer = peers.get(index) orelse continue;
+        try check_time(handle, deadline);
+        var policy = h3::default_client_config();
+        policy.group = options.group;
+        policy.danger_skip_certificate_verification = options.insecure;
+        policy.limits = limits;
+        policy.limits.connect_address = peer;
+        if candidate_deadline(handle, deadline, peers.len() - index) |at| { policy.limits.connect_millis = at.as_millis() - time::now(handle).as_millis(); }
+        if open_h3(handle, allocator, authority.as_bytes(), plan.url.host.as_bytes(), roots, policy) |client| {
+            errdefer client.deinit(allocator);
+            metrics.appconnect = time::monotonic_micros(handle) - metrics.start;
+            metrics.connect = metrics.appconnect;
+            try set_peer(allocator, var metrics, peer);
+            return Transport::Http3(H3Transport { client: move client, id: 0 });
+        } else |failure| {
+            if failure_code(failure) == 60 { return failure; }
+            if index + 1 == peers.len() { return failure; }
+        }
+    }
+    return net::Error::ConnectionRefused;
+}
+
+fn connect_transport(handle: Io, allocator: Allocator, options: Options, plan: Plan, roots: array::Array<string::String>, limits: http::Limits, var metrics: Metrics) -> Failure!Transport {
+    try check_time(handle, limits.deadline);
+    let peers = try resolve_peers(handle, allocator, options, plan.url);
+    defer peers.deinit(allocator);
+    metrics.namelookup = time::monotonic_micros(handle) - metrics.start;
+    try check_time(handle, limits.deadline);
+    if options.protocol == Protocol::Http3 or options.protocol == Protocol::H3Only {
+        if connect_h3(handle, allocator, options, plan, roots, peers, limits, var metrics) |connection| { return move connection; }
+        else |failure| {
+            if options.protocol == Protocol::H3Only or failure_code(failure) == 60 { return failure; }
+        }
+    }
+    return connect_tcp(handle, allocator, options, plan, roots, peers, limits, var metrics);
+}
+
+fn open_h3(handle: Io, allocator: Allocator, address: []u8, host: []u8, roots: array::Array<string::String>, policy: h3::ClientConfig) -> Failure!h3::ClientConnection {
+    if h3::connect(handle, allocator, address, host, roots, policy) |connection| { return move connection; }
+    else |failure| {
+        if failure == h3::Error::RequestIncomplete { return AppError::QuicHandshakeFailed; }
+        return failure;
+    }
+}
+
+fn resolve_peers(handle: Io, allocator: Allocator, options: Options, url: http::Url) -> Failure!array::Array<net::SocketAddr> {
+    if try resolve_override(allocator, options, url) |peer| {
+        var peers = array::new_alloc<net::SocketAddr>(allocator);
+        errdefer peers.deinit(allocator);
+        try peers.push_alloc(allocator, peer);
+        return move peers;
+    }
+    let port = net::Port::try_from(url.port.get()) orelse return http::Error::InvalidUrl;
+    return net::resolve_addrs(handle, allocator, url.host.as_bytes(), port, options.family);
+}
+
+fn candidate_deadline(handle: Io, deadline: ?time::Instant, candidates: i64) -> ?time::Instant {
+    if deadline |at| {
+        let now = time::now(handle);
+        let remaining = at.as_millis() - now.as_millis();
+        let budget = if remaining / candidates > 0 { remaining / candidates } else { 1 };
+        return now.add(time::millis(budget));
+    }
+    return null;
+}

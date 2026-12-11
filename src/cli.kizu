@@ -1,0 +1,233 @@
+import std::array;
+import std::http;
+import std::mem;
+import std::net;
+import std::string;
+import std::tls;
+
+enum Protocol { Auto, Http11, Http2, H2Prior, Http3, H3Only }
+
+struct DataPart { kind: i64, value: string::String }
+
+struct Options {
+    url: string::String,
+    method: string::String,
+    headers: http::Headers,
+    removed_headers: http::Headers,
+    data: array::Array<DataPart>,
+    resolve: array::Array<string::String>,
+    output: string::String,
+    dump_header: string::String,
+    write_out: string::String,
+    cacert: string::String,
+    protocol: Protocol,
+    group: tls::NamedGroup,
+    family: net::AddressFamily,
+    insecure: bool,
+    location: bool,
+    max_redirects: i64,
+    compressed: bool,
+    remote_name: bool,
+    include: bool,
+    verbose: bool,
+    silent: bool,
+    show_error: bool,
+    fail: bool,
+    fail_body: bool,
+    head: bool,
+    get: bool,
+    json: bool,
+    help: bool,
+    version: bool,
+    connect_millis: i64,
+    max_millis: i64,
+}
+
+fn options_new(allocator: Allocator) -> Options {
+    return Options {
+        url: string::new_alloc(allocator), method: string::new_alloc(allocator),
+        headers: http::headers_new(allocator), removed_headers: http::headers_new(allocator),
+        data: array::new_alloc<DataPart>(allocator), resolve: array::new_alloc<string::String>(allocator),
+        output: string::new_alloc(allocator), dump_header: string::new_alloc(allocator),
+        write_out: string::new_alloc(allocator), cacert: string::new_alloc(allocator),
+        protocol: Protocol::Auto, group: tls::NamedGroup::X25519MLKEM768, family: net::AddressFamily::Any,
+        insecure: false, location: false, max_redirects: 30, compressed: false, remote_name: false,
+        include: false, verbose: false, silent: false, show_error: false, fail: false, fail_body: false,
+        head: false, get: false, json: false, help: false, version: false, connect_millis: 30000, max_millis: 0,
+    };
+}
+
+fn (move self: Options) deinit(allocator: Allocator) -> void {
+    self.url.deinit(allocator);
+    self.method.deinit(allocator);
+    self.headers.deinit(allocator);
+    self.removed_headers.deinit(allocator);
+    self.data.deinit(allocator);
+    self.resolve.deinit(allocator);
+    self.output.deinit(allocator);
+    self.dump_header.deinit(allocator);
+    self.write_out.deinit(allocator);
+    self.cacert.deinit(allocator);
+
+    return;
+}
+
+fn needs_value(name: []u8) -> bool {
+    return equal(name, "request") or equal(name, "header") or equal(name, "data") or
+        equal(name, "data-raw") or equal(name, "data-binary") or equal(name, "json") or
+        equal(name, "user-agent") or equal(name, "referer") or equal(name, "user") or
+        equal(name, "group") or equal(name, "cacert") or equal(name, "resolve") or
+        equal(name, "max-redirs") or equal(name, "output") or equal(name, "dump-header") or
+        equal(name, "write-out") or equal(name, "connect-timeout") or equal(name, "max-time");
+}
+
+fn short_name(byte: u8) -> AppError![]u8 {
+    match byte {
+        'X' => return "request", 'H' => return "header", 'd' => return "data", 'G' => return "get", 'I' => return "head",
+        'A' => return "user-agent", 'e' => return "referer", 'u' => return "user", 'k' => return "insecure",
+        '4' => return "ipv4", '6' => return "ipv6", 'L' => return "location", 'o' => return "output", 'O' => return "remote-name",
+        'i' => return "include", 'D' => return "dump-header", 'v' => return "verbose", 'w' => return "write-out",
+        's' => return "silent", 'S' => return "show-error", 'f' => return "fail", 'm' => return "max-time",
+        'h' => return "help", 'V' => return "version", _ => return AppError::InvalidOption,
+    }
+}
+
+fn option_value(args: array::Array<string::String>, var index: i64) -> AppError![]u8 {
+    index = index + 1;
+    if args.at(index) |arg| { let bytes = arg.as_bytes(); return bytes; }
+    return AppError::MissingValue;
+}
+
+fn parse_arguments(allocator: Allocator, args: array::Array<string::String>, var out: Options) -> Failure!void {
+    var index = 0;
+    var terminated = false;
+    while args.at(index) |argument| {
+        let text = argument.as_bytes();
+        if !terminated and equal(text, "--") { terminated = true; }
+        else if !terminated and starts(text, "--") {
+            let end = find_byte(text, '=', 2) orelse mem::len(text);
+            let name = text[2..end];
+            if needs_value(name) {
+                if end < mem::len(text) {
+                    let value = text[end + 1..mem::len(text)];
+                    try apply_option(allocator, var out, name, value);
+                } else {
+                    let value = try option_value(args, var index);
+                    try apply_option(allocator, var out, name, value);
+                }
+            } else {
+                if end < mem::len(text) { return AppError::InvalidOption; }
+                try apply_option(allocator, var out, name, "");
+            }
+        } else if !terminated and mem::len(text) > 1 and text[0] == '-' {
+            var letter = 1;
+            while letter < mem::len(text) {
+                let name = try short_name(text[letter]);
+                if needs_value(name) {
+                    if letter + 1 < mem::len(text) {
+                        let value = text[letter + 1..mem::len(text)];
+                        try apply_option(allocator, var out, name, value);
+                    } else {
+                        let value = try option_value(args, var index);
+                        try apply_option(allocator, var out, name, value);
+                    }
+                    break;
+                }
+                try apply_option(allocator, var out, name, "");
+                letter = letter + 1;
+            }
+        } else {
+            if out.url.len() > 0 { return AppError::InvalidOption; }
+            try replace_text(allocator, var out.url, text);
+        }
+        index = index + 1;
+    }
+    if out.url.len() == 0 and !out.help and !out.version { return AppError::MissingUrl; }
+    if out.fail and out.fail_body { return AppError::InvalidOption; }
+
+    return;
+}
+
+fn set_user_header(allocator: Allocator, var out: Options, line: []u8) -> Failure!void {
+    let colon = find_byte(line, ':', 0) orelse return AppError::InvalidOption;
+    let name = trim(line[0..colon]);
+    let value = trim(line[colon + 1..mem::len(line)]);
+    if mem::len(value) == 0 {
+        out.headers.remove(allocator, name);
+        try out.removed_headers.set(allocator, name, "");
+    } else {
+        out.removed_headers.remove(allocator, name);
+        try out.headers.add(allocator, name, value);
+    }
+
+    return;
+}
+
+fn apply_option(allocator: Allocator, var out: Options, name: []u8, value: []u8) -> Failure!void {
+    if equal(name, "request") {
+        if mem::len(value) == 0 { return AppError::InvalidOption; }
+        try replace_text(allocator, var out.method, value);
+    }
+    else if equal(name, "header") { try set_user_header(allocator, var out, value); }
+    else if equal(name, "data") or equal(name, "data-raw") or equal(name, "data-binary") or equal(name, "json") {
+        let kind = if equal(name, "data-raw") { 1 } else { if equal(name, "data-binary") or equal(name, "json") { 2 } else { 0 } };
+        let part = DataPart { kind: kind, value: try string::from_bytes_alloc(allocator, value) };
+        errdefer part.deinit(allocator);
+        try out.data.push_alloc(allocator, move part);
+        if equal(name, "json") { out.json = true; }
+    }
+    else if equal(name, "user-agent") { try out.headers.set(allocator, "User-Agent", value); }
+    else if equal(name, "referer") { try out.headers.set(allocator, "Referer", value); }
+    else if equal(name, "user") {
+        var credentials = try string::from_bytes_alloc(allocator, value);
+        defer credentials.deinit(allocator);
+        if find_byte(value, ':', 0) == null { try credentials.append_byte_alloc(allocator, ':'); }
+        let auth = try basic_auth(allocator, credentials.as_bytes());
+        defer auth.deinit(allocator);
+        try out.headers.set(allocator, "Authorization", auth.as_bytes());
+    }
+    else if equal(name, "group") {
+        if http::equal_ascii_fold(value, "x25519") { out.group = tls::NamedGroup::X25519; }
+        else if http::equal_ascii_fold(value, "x25519mlkem768") { out.group = tls::NamedGroup::X25519MLKEM768; }
+        else { return AppError::InvalidOption; }
+    }
+    else if equal(name, "cacert") { try replace_text(allocator, var out.cacert, value); }
+    else if equal(name, "resolve") {
+        let entry = try string::from_bytes_alloc(allocator, value);
+        errdefer entry.deinit(allocator);
+        try out.resolve.push_alloc(allocator, move entry);
+    }
+    else if equal(name, "max-redirs") { out.max_redirects = try decimal(value); }
+    else if equal(name, "output") { try replace_text(allocator, var out.output, value); out.remote_name = false; }
+    else if equal(name, "dump-header") { try replace_text(allocator, var out.dump_header, value); }
+    else if equal(name, "write-out") { try replace_text(allocator, var out.write_out, value); }
+    else if equal(name, "connect-timeout") { out.connect_millis = try timeout_millis(value); }
+    else if equal(name, "max-time") { out.max_millis = try timeout_millis(value); }
+    else if equal(name, "get") { out.get = true; }
+    else if equal(name, "head") { out.head = true; out.include = true; }
+    else if equal(name, "http1.1") { out.protocol = Protocol::Http11; }
+    else if equal(name, "http2") { out.protocol = Protocol::Http2; }
+    else if equal(name, "http2-prior-knowledge") { out.protocol = Protocol::H2Prior; }
+    else if equal(name, "http3") { out.protocol = Protocol::Http3; }
+    else if equal(name, "http3-only") { out.protocol = Protocol::H3Only; }
+    else if equal(name, "pqc") { out.group = tls::NamedGroup::X25519MLKEM768; }
+    else if equal(name, "insecure") { out.insecure = true; }
+    else if equal(name, "ipv4") { out.family = net::AddressFamily::Ipv4; }
+    else if equal(name, "ipv6") { out.family = net::AddressFamily::Ipv6; }
+    else if equal(name, "location") { out.location = true; }
+    else if equal(name, "compressed") { out.compressed = true; }
+    else if equal(name, "remote-name") { out.remote_name = true; out.output.clear(); }
+    else if equal(name, "include") { out.include = true; }
+    else if equal(name, "verbose") { out.verbose = true; }
+    else if equal(name, "silent") { out.silent = true; }
+    else if equal(name, "show-error") { out.show_error = true; }
+    else if equal(name, "fail") { out.fail = true; }
+    else if equal(name, "fail-with-body") { out.fail_body = true; }
+    else if equal(name, "help") { out.help = true; }
+    else if equal(name, "version") { out.version = true; }
+    else { return AppError::InvalidOption; }
+
+    return;
+}
+
+pub fn (move self: DataPart) deinit(allocator: Allocator) -> void { self.value.deinit(allocator); return; }

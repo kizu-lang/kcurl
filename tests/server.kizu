@@ -1,0 +1,177 @@
+import std::crypto;
+import std::fmt;
+import std::fs;
+import std::http;
+import std::http::h2;
+import std::http::h3;
+import std::io;
+import std::mem;
+import std::net;
+import std::process;
+import std::string;
+import std::time;
+import std::tls;
+
+error Failure = h3::IoFailure or tls::RootsFailure or process::Error or io::Error;
+
+fn same(a: []u8, b: []u8) -> bool { return mem::equal_bytes(a, b); }
+
+fn main() -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    let mode = try process::arg(0);
+    if same(mode, "plain") { try plain_server(handle, allocator); return; }
+    if same(mode, "h2c") { try h2c_server(handle, allocator); return; }
+    let chain = try tls::load_roots_pem_file(handle, allocator, try process::arg(1));
+    defer chain.deinit(allocator);
+    let key = try fs::read_file_alloc(handle, allocator, try process::arg(2), mem::Limit::Bytes(8192));
+    defer key.deinit(allocator);
+    var config = http::default_multiplex_config();
+    config.http2.max_queued_response = 2097152;
+    config.http3.max_queued_response = 2097152;
+    if same(mode, "x25519") { config.tcp_group = tls::NamedGroup::X25519; config.http3.transport.group = tls::NamedGroup::X25519; }
+    var server = try http::listen_multiplexed(handle, allocator, "127.0.0.1:0", "127.0.0.1:0", chain, key.as_bytes(), config);
+    defer server.deinit(allocator);
+    try announce(handle, allocator, (try server.tcp_port()) orelse 0, (try server.udp_port(handle)) orelse 0);
+    while true {
+        if server.accept_stream(handle, allocator, 2097152) |incoming| {
+            try answer_multiplexed(handle, allocator, var server, move incoming);
+        } else |_| {}
+    }
+    return;
+}
+
+fn announce(handle: Io, allocator: Allocator, tcp: i64, udp: i64) -> Failure!void {
+    var line = string::new_alloc(allocator);
+    defer line.deinit(allocator);
+    try fmt::append_i64_alloc(allocator, var line, tcp);
+    try line.append_byte_alloc(allocator, ' ');
+    try fmt::append_i64_alloc(allocator, var line, udp);
+    try io::write_stdout_line(handle, line.as_bytes());
+    return;
+}
+
+fn plain_server(handle: Io, allocator: Allocator) -> Failure!void {
+    var server = try http::listen(handle, allocator, "127.0.0.1:0");
+    defer server.deinit(allocator);
+    try announce(handle, allocator, try server.local_port(), 0);
+    while true {
+        var exchange = try server.accept(handle, allocator, 2097152);
+        defer exchange.deinit(allocator);
+        try fill_response(handle, allocator, exchange.request, exchange.body, var exchange.response);
+        if is_chunked_request(exchange.request) {
+            try exchange.respond_head(handle, allocator, http::Framing::Chunked);
+            try exchange.write_all(handle, allocator, "chunk-one");
+            try exchange.write_all(handle, allocator, "chunk-two");
+            try exchange.finish_body(handle, allocator);
+        } else { try exchange.respond(handle, allocator); }
+    }
+    return;
+}
+
+fn h2c_server(handle: Io, allocator: Allocator) -> Failure!void {
+    var config = h2::default_server_config();
+    config.max_queued_response = 2097152;
+    var server = try h2::listen_h2c(handle, allocator, "127.0.0.1:0", config);
+    defer server.deinit(allocator);
+    try announce(handle, allocator, try server.local_port(), 0);
+    while true {
+        let incoming = try server.accept_stream(handle, allocator, 2097152);
+        let ticket = move incoming.ticket;
+        errdefer unsafe ticket.retire();
+        let request = move incoming.request;
+        defer request.deinit(allocator);
+        let body = move incoming.body;
+        defer body.deinit(allocator);
+        incoming.trailers.deinit(allocator);
+        var response = http::response_new(allocator);
+        defer response.deinit(allocator);
+        try fill_response(handle, allocator, request, body, var response);
+        try server.respond(handle, allocator, move ticket, response);
+    }
+    return;
+}
+
+fn answer_multiplexed(handle: Io, allocator: Allocator, var server: http::MultiplexServer, move incoming: http::IncomingRequest) -> Failure!void {
+    let ticket = move incoming.ticket;
+    errdefer unsafe ticket.retire();
+    let request = move incoming.request;
+    defer request.deinit(allocator);
+    let body = move incoming.body;
+    defer body.deinit(allocator);
+    incoming.trailers.deinit(allocator);
+    var response = http::response_new(allocator);
+    defer response.deinit(allocator);
+    try fill_response(handle, allocator, request, body, var response);
+    try server.respond(handle, allocator, move ticket, response);
+    return;
+}
+
+fn fill_response(handle: Io, allocator: Allocator, request: http::Request, body: string::String, var response: http::Response) -> Failure!void {
+    let target = request.target.as_bytes();
+    let path = http::path_of(target);
+    try response.header(allocator, "Content-Type", "text/plain");
+    if mem::starts_with(path, "/redirect/") {
+        let status_text = path[10..mem::len(path)];
+        var status = 0;
+        for 0..mem::len(status_text) |index| { status = status * 10 + cast<i64>(status_text[index] - '0'); }
+        try response.set_status(http::StatusCode::try_from(status) orelse 500);
+        var location = string::new_alloc(allocator);
+        defer location.deinit(allocator);
+        if !try http::form_value(allocator, http::query_of(target), "to", var location) { try location.append_bytes_alloc(allocator, "/inspect"); }
+        try response.header(allocator, "Location", location.as_bytes());
+        try response.write(allocator, "redirect");
+    } else if same(path, "/loop") {
+        try response.set_status(302);
+        try response.header(allocator, "Location", "/loop");
+    } else if same(path, "/error") {
+        try response.set_status(418);
+        try response.write(allocator, "teapot");
+    } else if same(path, "/slow") {
+        var poller = try net::poller_new(handle, 1);
+        defer poller.deinit();
+        let _ = try poller.wait(handle, time::after(handle, time::millis(500)));
+        try response.write(allocator, "late");
+    } else if same(path, "/large") {
+        var block = [16384]u8{};
+        for 0..16384 |index| { block[index] = cast<u8>(index % 251); }
+        let bytes = block.as_bytes();
+        for 0..32 |_| { try response.write(allocator, bytes); }
+    } else if same(path, "/echo") {
+        try response.write(allocator, body.as_bytes());
+    } else if same(path, "/digest") {
+        var digest = [32]u8{};
+        crypto::sha256(body.as_bytes(), var digest.as_mut_bytes());
+        let alphabet = "0123456789abcdef";
+        var hex = string::new_alloc(allocator);
+        defer hex.deinit(allocator);
+        for 0..32 |index| {
+            try hex.append_byte_alloc(allocator, alphabet[cast<i64>(digest[index] / 16)]);
+            try hex.append_byte_alloc(allocator, alphabet[cast<i64>(digest[index] % 16)]);
+        }
+        try response.write(allocator, hex.as_bytes());
+    } else if same(path, "/inspect") {
+        try response.write(allocator, request.method.as_bytes());
+        try response.write(allocator, "|");
+        try response.write(allocator, body.as_bytes());
+        try write_header(allocator, var response, request.headers, "Authorization");
+        try write_header(allocator, var response, request.headers, "Proxy-Authorization");
+        try write_header(allocator, var response, request.headers, "Cookie");
+        try write_header(allocator, var response, request.headers, "Content-Type");
+    } else if same(path, "/gzip") or same(path, "/deflate") {
+        try response.write(allocator, "compressed response payload");
+        try response.compress(allocator, if same(path, "/gzip") { "gzip" } else { "deflate" });
+    } else if same(path, "/chunked") {} else { try response.write(allocator, "hello from Kizu"); }
+    return;
+}
+
+fn write_header(allocator: Allocator, var response: http::Response, headers: http::Headers, name: []u8) -> Failure!void {
+    try response.write(allocator, "|");
+    if headers.find(name) |field| { try response.write(allocator, field.value.as_bytes()); }
+    return;
+}
+
+fn is_chunked_request(request: http::Request) -> bool {
+    let target = request.target.as_bytes();
+    return same(http::path_of(target), "/chunked");
+}

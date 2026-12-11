@@ -1,0 +1,49 @@
+import std::crypto::x509;
+import std::http;
+import std::http::h2;
+import std::net;
+import std::tls;
+
+fn failure_code(failure: Failure) -> u8 {
+    return match failure {
+        AppError::InvalidOption => 2, AppError::MissingValue => 2, AppError::MissingUrl => 2,
+        AppError::UnsafeFilename => 23, AppError::TooManyRedirects => 47,
+        AppError::NonReplayableRedirect => 65, AppError::InputFailed => 26,
+        AppError::OutputFailed => 23, AppError::HttpFailed => 22, AppError::CertificateFailed => 60, AppError::QuicHandshakeFailed => 35,
+        http::Error::InvalidUrl => 3, http::Error::UnsupportedScheme => 3,
+        net::Error::AddressNotFound => 6, net::Error::InvalidAddress => 3,
+        net::Error::ConnectionRefused => 7, net::Error::TimedOut => 28,
+        h2::Error::SettingsTimeout => 28, h2::Error::PingTimeout => 28,
+        x509::Error::Expired => 60, x509::Error::NameMismatch => 60,
+        x509::Error::BadSignature => 60, x509::Error::UnknownIssuer => 60,
+        x509::Error::Malformed => 60, x509::Error::Unsupported => 60,
+        http::Error::NoTrustedRoots => 60, tls::RootsError::NoCertificates => 60,
+        tls::RootsError::SystemStoreUnavailable => 60,
+        tls::Error::Alert => 35, tls::Error::BadSignature => 35,
+        tls::Error::BadRecord => 35, tls::Error::IllegalParameter => 35,
+        tls::Error::Unsupported => 35, tls::Error::UnexpectedMessage => 35,
+        _ => 56,
+    };
+}
+
+fn failure_message(failure: Failure) -> []u8 {
+    return match failure {
+        AppError::InvalidOption => "invalid or unsupported option; use --help",
+        AppError::MissingValue => "option requires a value",
+        AppError::MissingUrl => "no URL supplied; use --help",
+        AppError::UnsafeFilename => "unsafe or missing remote filename",
+        AppError::TooManyRedirects => "maximum redirects exceeded",
+        AppError::NonReplayableRedirect => "redirect requires replaying stdin; upload was not retried",
+        AppError::InputFailed => "could not read upload file",
+        AppError::OutputFailed => "could not write output",
+        AppError::HttpFailed => "server returned HTTP status 400 or greater",
+        AppError::QuicHandshakeFailed => "QUIC handshake closed before confirmation; certificate failure details are unavailable",
+        http::Error::BodyTooLarge => "buffered body exceeds the 16 MiB limit",
+        http::Error::UnsupportedVersion => "requested HTTP version is unavailable",
+        _ => match failure_code(failure) {
+            3 => "invalid URL or address", 6 => "could not resolve host", 7 => "could not connect",
+            28 => "operation timed out", 35 => "TLS handshake failed", 60 => "certificate verification failed",
+            _ => "transfer failed",
+        },
+    };
+}

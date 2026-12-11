@@ -1,0 +1,106 @@
+import std::http;
+import std::io;
+import std::mem;
+import std::testing;
+import std::tls;
+
+test "301 302 303 switch to GET and discard body framing" {
+    let a = mem::page_allocator();
+    for 301..304 |status| {
+        let options = try test_options(a, "-d|payload|-H|Content-Length: 7|https://example.test/a");
+        defer options.deinit(a);
+        var plan = try make_plan(io::blocking(), a, options);
+        defer plan.deinit(a);
+        try redirect_plan(a, var plan, status, "../next");
+        testing::expect(equal(plan.method.as_bytes(), "GET"));
+        testing::expect(!plan.has_body and plan.body_length == 0 and plan.body.len() == 0);
+        testing::expect(!plan.headers.has("Content-Type") and !plan.headers.has("Content-Length"));
+        testing::expect(equal(plan.url.target.as_bytes(), "/next"));
+    }
+}
+
+test "307 308 preserve replayable body and method" {
+    let a = mem::page_allocator();
+    for 307..309 |status| {
+        let options = try test_options(a, "-d|payload|https://example.test/a");
+        defer options.deinit(a);
+        var plan = try make_plan(io::blocking(), a, options);
+        defer plan.deinit(a);
+        try redirect_plan(a, var plan, status, "/next");
+        testing::expect(equal(plan.method.as_bytes(), "POST") and equal(plan.body.as_bytes(), "payload"));
+        testing::expect(plan.headers.has("Content-Type"));
+    }
+}
+
+test "cross origin redirects remove all credential headers permanently" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "-u|u:p|-H|Proxy-Authorization: secret|-H|Cookie: session=secret|https://example.test/a");
+    defer options.deinit(a);
+    var plan = try make_plan(io::blocking(), a, options);
+    defer plan.deinit(a);
+    try redirect_plan(a, var plan, 307, "/same");
+    testing::expect(plan.headers.has("Authorization") and plan.headers.has("Proxy-Authorization") and plan.headers.has("Cookie"));
+    try redirect_plan(a, var plan, 307, "https://example.test:8443/other");
+    testing::expect(!plan.headers.has("Authorization") and !plan.headers.has("Proxy-Authorization") and !plan.headers.has("Cookie"));
+    try redirect_plan(a, var plan, 307, "https://example.test/back");
+    testing::expect(!plan.headers.has("Authorization"));
+}
+
+test "HEAD stays HEAD through 303" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "-I|https://example.test/");
+    defer options.deinit(a);
+    var plan = try make_plan(io::blocking(), a, options);
+    defer plan.deinit(a);
+    try redirect_plan(a, var plan, 303, "/next");
+    testing::expect(equal(plan.method.as_bytes(), "HEAD"));
+}
+
+test "307 never replays a consumed stdin upload" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "--data-binary|@-|https://example.test/");
+    defer options.deinit(a);
+    var plan = try make_plan(io::blocking(), a, options);
+    defer plan.deinit(a);
+    if redirect_plan(a, var plan, 307, "/next") { testing::fail("stdin replay accepted"); }
+    else |failure| { testing::expect(failure_code(failure) == 65); }
+}
+
+test "write out reports observed metadata and six digit timing" {
+    let a = mem::page_allocator();
+    var metrics = metrics_new(io::blocking(), a);
+    defer metrics.deinit(a);
+    metrics.status = 201;
+    metrics.downloaded = 1048576;
+    metrics.redirects = 2;
+    metrics.total = 1234567;
+    try replace_text(a, var metrics.version, "3");
+    metrics.info.negotiated_group = tls::NamedGroup::X25519;
+    metrics.info.cipher_suite = tls::CipherSuite::Aes128GcmSha256;
+    try replace_text(a, var metrics.info.alpn, "h3");
+    let text = try format_write_out(a, "%{http_code}|%{http_version}|%{size_download}|%{num_redirects}|%{tls_group}|%{tls_cipher}|%{alpn}|%{time_total}|%%", metrics);
+    defer text.deinit(a);
+    testing::expect(equal(text.as_bytes(), "201|3|1048576|2|X25519|TLS_AES_128_GCM_SHA256|h3|1.234567|%"));
+}
+
+test "write out escapes and absent TLS are empty" {
+    let a = mem::page_allocator();
+    let metrics = metrics_new(io::blocking(), a);
+    defer metrics.deinit(a);
+    let text = try format_write_out(a, "%{tls_group}%{tls_cipher}%{alpn}\n\t", metrics);
+    defer text.deinit(a);
+    let bytes = text.as_bytes();
+    testing::expect(mem::len(bytes) == 2 and bytes[0] == 10 and bytes[1] == 9);
+    if format_write_out(a, "%{imaginary}", metrics) |bad| { bad.deinit(a); testing::fail("unknown variable accepted"); } else |_| {}
+}
+
+test "HTTP1 rejects ambiguous framing and oversized chunk numbers" {
+    let a = mem::page_allocator();
+    var headers = http::headers_new(a);
+    defer headers.deinit(a);
+    try headers.add(a, "Content-Length", "4");
+    try headers.add(a, "Content-Length", "5");
+    if response_length(headers) |_| { testing::fail("conflicting content lengths accepted"); } else |_| {}
+    testing::expect(try chunk_length("4000;extension=value") == 16384);
+    if chunk_length("fffffffffffffffff") |_| { testing::fail("overflowing chunk accepted"); } else |_| {}
+}
