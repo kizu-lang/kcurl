@@ -11,9 +11,8 @@ The optimized, stripped macOS arm64 executable is **1,265,560 bytes
 cryptography, X.509 validation, and compression come from Kizu's open-source
 standard library. The OS supplies sockets, files, trust roots, and entropy.
 
-This is a **curl-compatible subset**, with explicit limits below. The MIT
-source is available now. v0.1.0 is under review; the installers become usable
-when the first release is published.
+This is a **curl-compatible subset**, with explicit limits below. Both the
+MIT source and prebuilt 4-OS `v0.1.0` binaries are live today.
 
 ## Use
 
@@ -41,7 +40,13 @@ classical key exchange.
 
 ## Install
 
-After v0.1.0 is published:
+Homebrew (macOS arm64, Linux amd64, Linux arm64):
+
+```sh
+brew install kizu-lang/tap/kcurl
+```
+
+Shell installer (SHA-256 verified):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kizu-lang/kcurl/main/install.sh | sh
