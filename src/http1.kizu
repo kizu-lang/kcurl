@@ -1,0 +1,275 @@
+import std::http;
+import std::mem;
+import std::net;
+import std::string;
+import std::time;
+import std::tls;
+
+resource union Wire { Plain(net::TcpStream), Secure(tls::Connection) }
+
+fn (move self: Wire) deinit(allocator: Allocator) -> void {
+    match self { Plain(socket) => socket.deinit(), Secure(connection) => connection.deinit(allocator), }
+
+    return;
+}
+
+fn (var self: Wire) write(handle: Io, allocator: Allocator, bytes: []u8) -> Failure!void {
+    match self { Plain(socket) => try socket.write_all(handle, bytes), Secure(connection) => try connection.write(handle, allocator, bytes), }
+
+    return;
+}
+
+fn (var self: Wire) read(handle: Io, allocator: Allocator, var out: string::String) -> Failure!i64 {
+    return match self {
+        Plain(socket) => try socket.read_into(handle, allocator, var out, chunk_size),
+        Secure(connection) => try connection.read_into(handle, allocator, var out, chunk_size),
+    };
+}
+
+fn (var self: Wire) deadlines(at: ?time::Instant) -> void {
+    match self {
+        Plain(socket) => { socket.set_read_deadline(at); socket.set_write_deadline(at); },
+        Secure(connection) => { connection.set_read_deadline(at); connection.set_write_deadline(at); },
+    }
+
+    return;
+}
+
+fn (self: Wire) info(allocator: Allocator) -> Failure!tls::ConnectionInfo {
+    return match self {
+        Plain(_) => tls::empty_connection_info(allocator),
+        Secure(connection) => try connection.connection_info(allocator),
+    };
+}
+
+resource struct Http1 {
+    wire: Wire,
+    held: string::String,
+    at: i64,
+    remaining: i64,
+    chunked: bool,
+    need_chunk_crlf: bool,
+    upload_chunked: bool,
+    ended: bool,
+}
+
+fn http1_new(allocator: Allocator, move wire: Wire) -> Http1 {
+    return Http1 { wire: move wire, held: string::new_alloc(allocator), at: 0, remaining: -1, chunked: false, need_chunk_crlf: false, upload_chunked: false, ended: false };
+}
+
+fn (move self: Http1) deinit(allocator: Allocator) -> void {
+    self.wire.deinit(allocator);
+    self.held.deinit(allocator);
+    return;
+}
+
+fn (var self: Http1) compact(allocator: Allocator) -> Failure!void {
+    if self.at == 0 { return; }
+    if self.at == self.held.len() { self.held.clear(); self.at = 0; return; }
+    let tail = try clone_slice(allocator, self.held, self.at, self.held.len());
+    defer tail.deinit(allocator);
+    try replace_text(allocator, var self.held, tail.as_bytes());
+    self.at = 0;
+
+    return;
+}
+
+fn (var self: Http1) fill(handle: Io, allocator: Allocator) -> Failure!i64 {
+    try self.compact(allocator);
+    return self.wire.read(handle, allocator, var self.held);
+}
+
+fn (var self: Http1) send_head(handle: Io, allocator: Allocator, plan: Plan, headers: http::Headers) -> Failure!void {
+    self.upload_chunked = headers.has("Transfer-Encoding");
+    var text = try string::from_bytes_alloc(allocator, plan.method.as_bytes());
+    defer text.deinit(allocator);
+    try text.append_byte_alloc(allocator, ' ');
+    try text.append_bytes_alloc(allocator, plan.url.target.as_bytes());
+    try text.append_bytes_alloc(allocator, " HTTP/1.1");
+    try crlf(allocator, var text);
+    for 0..headers.count() |index| {
+        if headers.at(index) |field| {
+            try text.append_bytes_alloc(allocator, field.name.as_bytes());
+            try text.append_bytes_alloc(allocator, ": ");
+            try text.append_bytes_alloc(allocator, field.value.as_bytes());
+            try crlf(allocator, var text);
+        }
+    }
+    try crlf(allocator, var text);
+    try self.wire.write(handle, allocator, text.as_bytes());
+
+    return;
+}
+
+fn (var self: Http1) write_body(handle: Io, allocator: Allocator, bytes: []u8, chunked: bool) -> Failure!void {
+    if !chunked { try self.wire.write(handle, allocator, bytes); return; }
+    var head = string::new_alloc(allocator);
+    defer head.deinit(allocator);
+    try http::append_hex(allocator, var head, mem::len(bytes));
+    try crlf(allocator, var head);
+    try self.wire.write(handle, allocator, head.as_bytes());
+    if mem::len(bytes) > 0 { try self.wire.write(handle, allocator, bytes); }
+    head.clear();
+    try crlf(allocator, var head);
+    try self.wire.write(handle, allocator, head.as_bytes());
+
+    return;
+}
+
+fn response_length(headers: http::Headers) -> Failure!?i64 {
+    var length: ?i64 = null;
+    for 0..headers.count() |index| {
+        if headers.at(index) |field| {
+            if http::equal_ascii_fold(field.name.as_bytes(), "Content-Length") {
+                let field_bytes = field.value.as_bytes();
+                let value = decimal(trim(field_bytes)) catch return http::Error::MalformedResponse;
+                if length |previous| { if value != previous { return http::Error::ConflictingFraming; } }
+                length = value;
+            }
+        }
+    }
+    return length;
+}
+
+fn (var self: Http1) receive(handle: Io, allocator: Allocator, method: []u8, limits: http::Limits) -> Failure!http::ClientResponse {
+    var interim = 0;
+    while true {
+        var end = http::head_end(self.held.as_bytes(), self.at);
+        while end == null {
+            if self.held.len() - self.at > limits.max_head_bytes { return http::Error::HeadTooLarge; }
+            if try self.fill(handle, allocator) == 0 { return http::Error::Incomplete; }
+            end = http::head_end(self.held.as_bytes(), self.at);
+        }
+        let stop = end orelse return http::Error::Incomplete;
+        if stop - self.at > limits.max_head_bytes { return http::Error::HeadTooLarge; }
+        var response = try parse_held_head(allocator, self.held, self.at, stop, limits);
+        defer response.deinit(allocator);
+        self.at = stop;
+        if response.status >= 100 and response.status < 200 {
+            if response.status == 101 or interim >= 16 { return http::Error::UnsupportedVersion; }
+            interim = interim + 1;
+            continue;
+        }
+        let length = try response_length(response.headers);
+        var transfer_count = 0;
+        for 0..response.headers.count() |index| {
+            if response.headers.at(index) |field| {
+                if http::equal_ascii_fold(field.name.as_bytes(), "Transfer-Encoding") {
+                    transfer_count = transfer_count + 1;
+                    let field_bytes = field.value.as_bytes();
+                    if !http::equal_ascii_fold(trim(field_bytes), "chunked") { return http::Error::UnsupportedEncoding; }
+                }
+            }
+        }
+        if transfer_count > 1 or (transfer_count > 0 and length != null) { return http::Error::ConflictingFraming; }
+        self.chunked = transfer_count == 1;
+        self.remaining = if self.chunked { 0 } else { length orelse -1 };
+        self.ended = equal(method, "HEAD") or response.status == 204 or response.status == 304;
+        let info = try self.wire.info(allocator);
+        defer info.deinit(allocator);
+        try response.connection_info.copy_from(allocator, info);
+        return clone_response_head(allocator, response);
+    }
+    return http::Error::Incomplete;
+}
+
+fn (var self: Http1) line(handle: Io, allocator: Allocator, max: i64) -> Failure!string::String {
+    while true {
+        if find_byte(self.held.as_bytes(), 13, self.at) |end| {
+            if end + 1 < self.held.len() {
+                if byte_at(self.held, end + 1) != 10 { return http::Error::MalformedChunk; }
+                if end - self.at > max { return http::Error::HeadTooLarge; }
+                let out = try clone_slice(allocator, self.held, self.at, end);
+                self.at = end + 2;
+                return move out;
+            }
+        }
+        if self.held.len() - self.at > max { return http::Error::HeadTooLarge; }
+        if try self.fill(handle, allocator) == 0 { return http::Error::Incomplete; }
+    }
+    return http::Error::Incomplete;
+}
+
+fn chunk_length(bytes: []u8) -> Failure!i64 {
+    let end = find_byte(bytes, ';', 0) orelse mem::len(bytes);
+    let digits = trim(bytes[0..end]);
+    if mem::len(digits) == 0 { return http::Error::MalformedChunk; }
+    var value = 0;
+    for 0..mem::len(digits) |byte_index| {
+        let byte = digits[byte_index];
+        let digit = try hex_digit(byte);
+        if value > 576460752303423487 { return http::Error::MalformedChunk; }
+        value = value * 16 + digit;
+    }
+    return value;
+}
+
+fn (var self: Http1) read_body(handle: Io, allocator: Allocator, var out: string::String) -> Failure!bool {
+    out.clear();
+    if self.ended { return true; }
+    if self.chunked and self.remaining == 0 {
+        if self.need_chunk_crlf {
+            let ending = try self.line(handle, allocator, 0);
+            ending.deinit(allocator);
+        }
+        let line = try self.line(handle, allocator, 8192);
+        defer line.deinit(allocator);
+        self.remaining = try chunk_length(line.as_bytes());
+        self.need_chunk_crlf = true;
+        if self.remaining == 0 {
+            var total = 0;
+            while true {
+                let trailer = try self.line(handle, allocator, 32768 - total);
+                let size = trailer.len();
+                trailer.deinit(allocator);
+                total = total + size + 2;
+                if size == 0 { break; }
+                if total > 32768 { return http::Error::HeadTooLarge; }
+            }
+            self.ended = true;
+            return true;
+        }
+    }
+    if !self.chunked and self.remaining == 0 { self.ended = true; return true; }
+    if self.at == self.held.len() {
+        let count = try self.fill(handle, allocator);
+        if count == 0 {
+            if self.remaining >= 0 { return http::Error::Incomplete; }
+            self.ended = true;
+            return true;
+        }
+    }
+    var count = self.held.len() - self.at;
+    if count > chunk_size { count = chunk_size; }
+    if self.remaining >= 0 and count > self.remaining { count = self.remaining; }
+    try append_slice(allocator, var out, self.held, self.at, self.at + count);
+    self.at = self.at + count;
+    if self.remaining >= 0 { self.remaining = self.remaining - count; }
+    return false;
+}
+
+fn hex_digit(byte: u8) -> Failure!i64 {
+    if byte >= '0' and byte <= '9' { return cast<i64>(byte - '0'); }
+    if byte >= 'a' and byte <= 'f' { return cast<i64>(byte - 'a') + 10; }
+    if byte >= 'A' and byte <= 'F' { return cast<i64>(byte - 'A') + 10; }
+    return http::Error::MalformedChunk;
+}
+
+fn parse_held_head(allocator: Allocator, held: string::String, from: i64, to: i64, limits: http::Limits) -> Failure!http::ClientResponse {
+    let bytes = held.as_bytes();
+    return http::parse_response_head(allocator, bytes[from..to], limits);
+}
+
+fn clone_response_head(allocator: Allocator, response: http::ClientResponse) -> Failure!http::ClientResponse {
+    let reason = try response.reason.clone_alloc(allocator);
+    errdefer reason.deinit(allocator);
+    let headers = try copy_headers(allocator, response.headers);
+    errdefer headers.deinit(allocator);
+    let info = try response.connection_info.clone(allocator);
+    return http::ClientResponse {
+        status: response.status, version: response.version,
+        reason: move reason, headers: move headers,
+        body: string::new_alloc(allocator), trailers: http::headers_new(allocator),
+        connection_info: move info,
+    };
+}

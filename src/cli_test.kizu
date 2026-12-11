@@ -1,0 +1,168 @@
+import std::array;
+import std::http;
+import std::io;
+import std::mem;
+import std::net;
+import std::string;
+import std::testing;
+import std::tls;
+
+fn test_options(allocator: Allocator, text: []u8) -> Failure!Options {
+    var args = array::new_alloc<string::String>(allocator);
+    defer args.deinit(allocator);
+    var start = 0;
+    while start < mem::len(text) {
+        let end = find_byte(text, '|', start) orelse mem::len(text);
+        let item = try string::from_bytes_alloc(allocator, text[start..end]);
+        errdefer item.deinit(allocator);
+        try args.push_alloc(allocator, move item);
+        start = end + 1;
+    }
+    var options = options_new(allocator);
+    errdefer options.deinit(allocator);
+    try parse_arguments(allocator, args, var options);
+    return move options;
+}
+
+fn expect_header(headers: http::Headers, name: []u8, expected: []u8) -> void {
+    if headers.find(name) |field| { testing::expect(equal(field.value.as_bytes(), expected)); }
+    else { testing::fail("missing header"); }
+    return;
+}
+
+test "bundled short flags preserve each curl meaning" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "-fsSL|-iL|-vI|https://example.test/");
+    defer options.deinit(a);
+    testing::expect(options.fail and options.silent and options.show_error and options.location);
+    testing::expect(options.include and options.verbose and options.head);
+    testing::expect(!options.insecure);
+    testing::expect(options.group == tls::NamedGroup::X25519MLKEM768);
+}
+
+test "long equals values and attached short values" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "--request=PATCH|-oresult.txt|--max-redirs|12|--connect-timeout=1.5|-m.25|http://example.test");
+    defer options.deinit(a);
+    testing::expect(equal(options.method.as_bytes(), "PATCH"));
+    testing::expect(equal(options.output.as_bytes(), "result.txt"));
+    testing::expect(options.max_redirects == 12 and options.connect_millis == 1500 and options.max_millis == 250);
+}
+
+test "terminator makes a leading dash positional" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "--|--example");
+    defer options.deinit(a);
+    testing::expect(equal(options.url.as_bytes(), "--example"));
+}
+
+test "unknown flags missing values and extra URLs are errors" {
+    let a = mem::page_allocator();
+    for 0..4 |index| {
+        let input = match index { 0 => "--unknown|http://example.test", 1 => "-o", 2 => "--silent=yes|http://example.test", _ => "http://a.test|http://b.test", };
+        if test_options(a, input) |options| { options.deinit(a); testing::fail("invalid command accepted"); }
+        else |failure| { testing::expect(failure_code(failure) == 2); }
+    }
+}
+
+test "JSON sets POST and both JSON headers" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "--json|{}|http://example.test");
+    defer options.deinit(a);
+    let plan = try make_plan(io::blocking(), a, options);
+    defer plan.deinit(a);
+    testing::expect(equal(plan.method.as_bytes(), "POST"));
+    testing::expect(equal(plan.body.as_bytes(), "{}"));
+    expect_header(plan.headers, "Content-Type", "application/json");
+    expect_header(plan.headers, "Accept", "application/json");
+}
+
+test "multiple data parts join with ampersand and data raw retains at" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "-d|a=1|--data-raw|@literal|http://example.test");
+    defer options.deinit(a);
+    let plan = try make_plan(io::blocking(), a, options);
+    defer plan.deinit(a);
+    testing::expect(equal(plan.body.as_bytes(), "a=1&@literal"));
+    expect_header(plan.headers, "Content-Type", "application/x-www-form-urlencoded");
+}
+
+test "get appends data to an existing query and clears the upload" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "-G|-d|b=2|http://example.test/?a=1");
+    defer options.deinit(a);
+    let plan = try make_plan(io::blocking(), a, options);
+    defer plan.deinit(a);
+    testing::expect(equal(plan.url.target.as_bytes(), "/?a=1&b=2"));
+    testing::expect(equal(plan.method.as_bytes(), "GET") and !plan.has_body and plan.body_length == 0);
+}
+
+test "header removal suppresses defaults and repeated custom headers survive" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "-H|Accept:|-H|User-Agent:|-H|X-Tag: one|-H|X-Tag: two|http://example.test");
+    defer options.deinit(a);
+    let plan = try make_plan(io::blocking(), a, options);
+    defer plan.deinit(a);
+    testing::expect(!plan.headers.has("Accept") and !plan.headers.has("User-Agent"));
+    testing::expect(plan.headers.count() == 2);
+}
+
+test "Basic authentication uses RFC 4648 padding" {
+    let a = mem::page_allocator();
+    let first = try basic_auth(a, "u:p");
+    defer first.deinit(a);
+    let second = try basic_auth(a, "a");
+    defer second.deinit(a);
+    let third = try basic_auth(a, "ab");
+    defer third.deinit(a);
+    testing::expect(equal(first.as_bytes(), "Basic dTpw"));
+    testing::expect(equal(second.as_bytes(), "Basic YQ=="));
+    testing::expect(equal(third.as_bytes(), "Basic YWI="));
+    let options = try test_options(a, "-u|Aladdin:open sesame|http://example.test");
+    defer options.deinit(a);
+    expect_header(options.headers, "Authorization", "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+}
+
+test "fractional timeouts round positive submillisecond values up" {
+    testing::expect(try timeout_millis("1.5") == 1500);
+    testing::expect(try timeout_millis(".0001") == 1);
+    testing::expect(try timeout_millis("0") == 0);
+    if timeout_millis("-1") |_| { testing::fail("negative timeout accepted"); } else |_| {}
+    if timeout_millis("1.2.3") |_| { testing::fail("invalid timeout accepted"); } else |_| {}
+}
+
+test "resolve preserves TLS host and validates numeric addresses" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "--resolve|example.test:8443:[::1]|-6|https://example.test:8443/");
+    defer options.deinit(a);
+    let url = try http::parse_url(a, options.url.as_bytes());
+    defer url.deinit(a);
+    let peer = (try resolve_override(a, options, url)) orelse return AppError::InvalidOption;
+    testing::expect(peer.family == net::IpFamily::Ipv6 and peer.port == 8443);
+    testing::expect(equal(url.host.as_bytes(), "example.test"));
+}
+
+test "remote filenames strip directories and reject decoded traversal" {
+    let a = mem::page_allocator();
+    let url = try http::parse_url(a, "https://example.test/a/report.txt?download=1");
+    defer url.deinit(a);
+    let name = try remote_filename(a, url);
+    defer name.deinit(a);
+    testing::expect(equal(name.as_bytes(), "report.txt"));
+    for 0..4 |index| {
+        let text = match index { 0 => "https://example.test/%2e%2e", 1 => "https://example.test/a%2fb", 2 => "https://example.test/%5csecret", _ => "https://example.test/", };
+        let unsafe_url = try http::parse_url(a, text);
+        defer unsafe_url.deinit(a);
+        if remote_filename(a, unsafe_url) |unsafe_name| { unsafe_name.deinit(a); testing::fail("unsafe filename accepted"); }
+        else |failure| { testing::expect(failure_code(failure) == 23); }
+    }
+}
+
+test "binary stdin is explicitly nonreplayable and unknown length" {
+    let a = mem::page_allocator();
+    let options = try test_options(a, "--data-binary|@-|http://example.test");
+    defer options.deinit(a);
+    let plan = try make_plan(io::blocking(), a, options);
+    defer plan.deinit(a);
+    testing::expect(plan.stdin and !plan.replayable and plan.body_length == -1);
+}

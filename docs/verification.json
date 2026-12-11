@@ -1,0 +1,449 @@
+{
+  "recorded_at": "2026-12-11T07:45:34.787122+00:00",
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "binary_bytes": 1265560,
+  "kcurl_version": [
+    "kcurl 0.1.0 (Kizu v0.33.1) \u2014 0 C, 0 OpenSSL, 0 libcurl, 0 nghttp2, 0 ngtcp2",
+    "Protocols: http/1.1 http/2 http/3",
+    "TLS 1.3 (X25519MLKEM768, X25519)"
+  ],
+  "curl_version": "curl 8.7.1 (x86_64-apple-darwin26.0) libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.12 nghttp2/1.69.0",
+  "sampling": "One request per parity cell; timing is not a controlled throughput benchmark.",
+  "matrix": [
+    {
+      "url": "https://www.cloudflare.com/robots.txt",
+      "requested_http": "1.1",
+      "requested_group": "default",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "1.1",
+          "size_download": "1099",
+          "tls_group": "X25519MLKEM768",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "http/1.1",
+          "time_namelookup": "0.016728",
+          "time_connect": "0.027510",
+          "time_appconnect": "0.048756",
+          "time_starttransfer": "0.073597",
+          "time_total": "0.073755"
+        },
+        "sha256": "c6e360cc6e931ea35c33ae917ff9e2194eb55f79f68e949ec54bcd4533324d98",
+        "bytes": 1099,
+        "wall_seconds": 0.07796220807358623,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "c6e360cc6e931ea35c33ae917ff9e2194eb55f79f68e949ec54bcd4533324d98",
+        "bytes": 1099,
+        "http_code": 200,
+        "http_version": "1.1",
+        "elapsed_seconds": 0.067854,
+        "client": "/usr/bin/curl"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://www.cloudflare.com/robots.txt",
+      "requested_http": "2",
+      "requested_group": "default",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "2",
+          "size_download": "1099",
+          "tls_group": "X25519MLKEM768",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "h2",
+          "time_namelookup": "0.006200",
+          "time_connect": "0.013927",
+          "time_appconnect": "0.036634",
+          "time_starttransfer": "0.069105",
+          "time_total": "0.069302"
+        },
+        "sha256": "c6e360cc6e931ea35c33ae917ff9e2194eb55f79f68e949ec54bcd4533324d98",
+        "bytes": 1099,
+        "wall_seconds": 0.07299420889467001,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "c6e360cc6e931ea35c33ae917ff9e2194eb55f79f68e949ec54bcd4533324d98",
+        "bytes": 1099,
+        "http_code": 200,
+        "http_version": "2",
+        "elapsed_seconds": 0.054718,
+        "client": "/usr/bin/curl"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://www.cloudflare.com/robots.txt",
+      "requested_http": "3",
+      "requested_group": "default",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "3",
+          "size_download": "1099",
+          "tls_group": "X25519MLKEM768",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "h3",
+          "time_namelookup": "0.007521",
+          "time_connect": "0.041489",
+          "time_appconnect": "0.041489",
+          "time_starttransfer": "0.089143",
+          "time_total": "0.089536"
+        },
+        "sha256": "c6e360cc6e931ea35c33ae917ff9e2194eb55f79f68e949ec54bcd4533324d98",
+        "bytes": 1099,
+        "wall_seconds": 0.09662350011058152,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "c6e360cc6e931ea35c33ae917ff9e2194eb55f79f68e949ec54bcd4533324d98",
+        "bytes": 1099,
+        "http_code": 200,
+        "http_version": 30,
+        "elapsed_seconds": 0.14375733421184123,
+        "client": "curl_cffi 0.14.0"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://www.cloudflare.com/robots.txt",
+      "requested_http": "3",
+      "requested_group": "x25519",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "3",
+          "size_download": "1099",
+          "tls_group": "X25519",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "h3",
+          "time_namelookup": "0.017751",
+          "time_connect": "0.047153",
+          "time_appconnect": "0.047153",
+          "time_starttransfer": "0.089837",
+          "time_total": "0.090122"
+        },
+        "sha256": "c6e360cc6e931ea35c33ae917ff9e2194eb55f79f68e949ec54bcd4533324d98",
+        "bytes": 1099,
+        "wall_seconds": 0.10115649993531406,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "c6e360cc6e931ea35c33ae917ff9e2194eb55f79f68e949ec54bcd4533324d98",
+        "bytes": 1099,
+        "http_code": 200,
+        "http_version": 30,
+        "elapsed_seconds": 0.059128958033397794,
+        "client": "curl_cffi 0.14.0"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://www.google.com/robots.txt",
+      "requested_http": "1.1",
+      "requested_group": "default",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "1.1",
+          "size_download": "12526",
+          "tls_group": "X25519MLKEM768",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "http/1.1",
+          "time_namelookup": "0.025583",
+          "time_connect": "0.036398",
+          "time_appconnect": "0.076601",
+          "time_starttransfer": "0.088649",
+          "time_total": "0.089351"
+        },
+        "sha256": "7c4296648e493c8d559002f03311bf44c2426ca6d5f056c53c629093e3f404f5",
+        "bytes": 12526,
+        "wall_seconds": 0.10151708289049566,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "7c4296648e493c8d559002f03311bf44c2426ca6d5f056c53c629093e3f404f5",
+        "bytes": 12526,
+        "http_code": 200,
+        "http_version": "1.1",
+        "elapsed_seconds": 0.044173,
+        "client": "/usr/bin/curl"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://www.google.com/robots.txt",
+      "requested_http": "2",
+      "requested_group": "default",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "2",
+          "size_download": "12526",
+          "tls_group": "X25519MLKEM768",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "h2",
+          "time_namelookup": "0.011072",
+          "time_connect": "0.102497",
+          "time_appconnect": "0.142961",
+          "time_starttransfer": "0.157896",
+          "time_total": "0.169416"
+        },
+        "sha256": "7c4296648e493c8d559002f03311bf44c2426ca6d5f056c53c629093e3f404f5",
+        "bytes": 12526,
+        "wall_seconds": 0.18155320803634822,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "7c4296648e493c8d559002f03311bf44c2426ca6d5f056c53c629093e3f404f5",
+        "bytes": 12526,
+        "http_code": 200,
+        "http_version": "2",
+        "elapsed_seconds": 0.079301,
+        "client": "/usr/bin/curl"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://www.google.com/robots.txt",
+      "requested_http": "3",
+      "requested_group": "default",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "3",
+          "size_download": "12526",
+          "tls_group": "X25519MLKEM768",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "h3",
+          "time_namelookup": "0.016990",
+          "time_connect": "0.074510",
+          "time_appconnect": "0.074510",
+          "time_starttransfer": "0.094798",
+          "time_total": "0.096377"
+        },
+        "sha256": "7c4296648e493c8d559002f03311bf44c2426ca6d5f056c53c629093e3f404f5",
+        "bytes": 12526,
+        "wall_seconds": 0.11193987494334579,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "7c4296648e493c8d559002f03311bf44c2426ca6d5f056c53c629093e3f404f5",
+        "bytes": 12526,
+        "http_code": 200,
+        "http_version": 30,
+        "elapsed_seconds": 0.0650044169742614,
+        "client": "curl_cffi 0.14.0"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://www.google.com/robots.txt",
+      "requested_http": "3",
+      "requested_group": "x25519",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "3",
+          "size_download": "12526",
+          "tls_group": "X25519",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "h3",
+          "time_namelookup": "0.010981",
+          "time_connect": "0.052283",
+          "time_appconnect": "0.052283",
+          "time_starttransfer": "0.074695",
+          "time_total": "0.076041"
+        },
+        "sha256": "7c4296648e493c8d559002f03311bf44c2426ca6d5f056c53c629093e3f404f5",
+        "bytes": 12526,
+        "wall_seconds": 0.08392295800149441,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "7c4296648e493c8d559002f03311bf44c2426ca6d5f056c53c629093e3f404f5",
+        "bytes": 12526,
+        "http_code": 200,
+        "http_version": 30,
+        "elapsed_seconds": 0.16806629206985235,
+        "client": "curl_cffi 0.14.0"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://github.com/robots.txt",
+      "requested_http": "1.1",
+      "requested_group": "default",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "1.1",
+          "size_download": "30190",
+          "tls_group": "X25519",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "http/1.1",
+          "time_namelookup": "0.025233",
+          "time_connect": "0.035600",
+          "time_appconnect": "0.067548",
+          "time_starttransfer": "0.080609",
+          "time_total": "0.099392"
+        },
+        "sha256": "8574d173addf5845b005be576c1ace600547d47d00642d4f4b6587e2c5749da4",
+        "bytes": 30190,
+        "wall_seconds": 0.11291820788756013,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "8574d173addf5845b005be576c1ace600547d47d00642d4f4b6587e2c5749da4",
+        "bytes": 30190,
+        "http_code": 200,
+        "http_version": "1.1",
+        "elapsed_seconds": 0.061376,
+        "client": "/usr/bin/curl"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://github.com/robots.txt",
+      "requested_http": "2",
+      "requested_group": "default",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "2",
+          "size_download": "30190",
+          "tls_group": "X25519",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "h2",
+          "time_namelookup": "0.009439",
+          "time_connect": "0.019656",
+          "time_appconnect": "0.051963",
+          "time_starttransfer": "0.064828",
+          "time_total": "0.075507"
+        },
+        "sha256": "8574d173addf5845b005be576c1ace600547d47d00642d4f4b6587e2c5749da4",
+        "bytes": 30190,
+        "wall_seconds": 0.08508620806969702,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "8574d173addf5845b005be576c1ace600547d47d00642d4f4b6587e2c5749da4",
+        "bytes": 30190,
+        "http_code": 200,
+        "http_version": "2",
+        "elapsed_seconds": 0.053848,
+        "client": "/usr/bin/curl"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://cloudflare-quic.com/",
+      "requested_http": "3",
+      "requested_group": "default",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "3",
+          "size_download": "125959",
+          "tls_group": "X25519MLKEM768",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "h3",
+          "time_namelookup": "0.092881",
+          "time_connect": "0.143586",
+          "time_appconnect": "0.143586",
+          "time_starttransfer": "0.165363",
+          "time_total": "0.258247"
+        },
+        "sha256": "e780d190655e12835cc1ce78cba17c370ce449d1366e79e50a0ba797e45bf562",
+        "bytes": 125959,
+        "wall_seconds": 0.267064374871552,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "e780d190655e12835cc1ce78cba17c370ce449d1366e79e50a0ba797e45bf562",
+        "bytes": 125959,
+        "http_code": 200,
+        "http_version": 30,
+        "elapsed_seconds": 0.07897899998351932,
+        "client": "curl_cffi 0.14.0"
+      },
+      "result": "MATCH"
+    },
+    {
+      "url": "https://quic.aiortc.org/",
+      "requested_http": "3",
+      "requested_group": "default",
+      "kcurl": {
+        "exit_code": 0,
+        "metadata": {
+          "http_code": "200",
+          "http_version": "3",
+          "size_download": "1196",
+          "tls_group": "X25519MLKEM768",
+          "tls_cipher": "TLS_AES_128_GCM_SHA256",
+          "alpn": "h3",
+          "time_namelookup": "0.025776",
+          "time_connect": "0.598629",
+          "time_appconnect": "0.598629",
+          "time_starttransfer": "0.874055",
+          "time_total": "0.888454"
+        },
+        "sha256": "04865a165cb7239080302c39019ca17e1fb18cf39088410944110e56f97b619b",
+        "bytes": 1196,
+        "wall_seconds": 0.902051666053012,
+        "error": ""
+      },
+      "reference": {
+        "sha256": "04865a165cb7239080302c39019ca17e1fb18cf39088410944110e56f97b619b",
+        "bytes": 1196,
+        "http_code": 200,
+        "http_version": 30,
+        "elapsed_seconds": 0.7887072910089046,
+        "client": "curl_cffi 0.14.0"
+      },
+      "result": "MATCH"
+    }
+  ],
+  "cloudflare_trace": {
+    "kcurl": {
+      "exit_code": 0,
+      "metadata": {
+        "http_code": "200",
+        "http_version": "3",
+        "size_download": "240",
+        "tls_group": "X25519MLKEM768",
+        "tls_cipher": "TLS_AES_128_GCM_SHA256",
+        "alpn": "h3",
+        "time_namelookup": "0.017571",
+        "time_connect": "0.050596",
+        "time_appconnect": "0.050596",
+        "time_starttransfer": "0.150187",
+        "time_total": "0.150707"
+      },
+      "sha256": "931640b247b436629b4e300a5a54a336dd3bdc13e31cf95164246d0e9a2a96af",
+      "bytes": 240,
+      "wall_seconds": 0.16115270811133087,
+      "error": ""
+    },
+    "server": {
+      "http": "http/3",
+      "tls": "TLSv1.3",
+      "kex": "X25519MLKEM768"
+    }
+  }
+}
